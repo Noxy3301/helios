@@ -915,6 +915,47 @@ TEST_F(EpochScanCheckpointTest, TheSecondaryWalkServesTheSegmentPool) {
   EXPECT_GT(preparations.load(), prepared_by_logger);
 }
 
+TEST_F(EpochScanCheckpointTest, KeysInsertedAboveTheWalkDoNotExtendIt) {
+  constexpr int kRows = 64;
+  Pipe scan_arrived;
+  Pipe scan_release;
+  auto config = MakeConfig();
+  helios::storage::Database db(config);
+  TestHelper::CreateTable(db, kTable);
+  for (int i = 0; i < kRows; ++i) {
+    ASSERT_TRUE(CommitWrite(db, "k" + std::to_string(100 + i), "one"));
+  }
+
+  // The inserts are capped, so an unbounded walk ends too.
+  std::atomic<int> copies{0};
+  auto releaser = std::async(std::launch::async, [&] {
+    char arrived = 0;
+    while (::read(scan_arrived.read_fd(), &arrived, 1) == 1) {
+      const int copy = ++copies;
+      if (copy <= 4 * kRows &&
+          !CommitWrite(db, "z" + std::to_string(1000 + copy), "two")) {
+        return false;
+      }
+      if (::write(scan_release.write_fd(), "r", 1) != 1) return false;
+    }
+    return true;
+  });
+  CloseWriteOnExit close_scan_arrived{scan_arrived};
+  points_.arm("HELIOS_DEBUG_SYNC_CHECKPOINT_BEFORE_ROW_COPY",
+              "arrive_and_wait:" + std::to_string(scan_arrived.write_fd()) +
+                  ":" + std::to_string(scan_release.read_fd()));
+
+  auto scan =
+      std::async(std::launch::async, [&db] { return db.WriteCheckpoint(); });
+  ReleaseOnExit release_scan_on_exit{scan_release.write_fd()};
+  ASSERT_EQ(scan.wait_for(kTestTimeout), std::future_status::ready);
+  EXPECT_TRUE(scan.get());
+  EXPECT_EQ(copies.load(), kRows);
+  scan_arrived.close_write();
+  ASSERT_EQ(releaser.wait_for(kTestTimeout), std::future_status::ready);
+  EXPECT_TRUE(releaser.get());
+}
+
 TEST_F(EpochScanCheckpointTest, ALeftoverWorkingFileIsNotRead) {
   {
     auto config = MakeConfig();

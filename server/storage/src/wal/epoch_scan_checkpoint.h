@@ -43,8 +43,9 @@ class Logger;
  * running.
  *
  * The scan starts after a barrier, so every commit at or below the start epoch
- * is already in memory. Versions above it are left to the log, except UNIQUE
- * entries, and recovery applies the checkpoint under the log's own
+ * is already in memory, and walks each tree up to the largest key it holds
+ * when its walk begins. Versions above the start epoch are left to the log,
+ * except UNIQUE entries; recovery applies the checkpoint under the log's
  * newest-transaction-id-wins rule and replays everything above the start
  * epoch. Each row's copy is torn-free under the read path's version protocol,
  * and the checkpoint is published only once the log covers every epoch the scan

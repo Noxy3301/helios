@@ -17,6 +17,7 @@
 #include <cstring>
 #include <filesystem>
 #include <msgpack.hpp>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -190,6 +191,19 @@ EpochScanCheckpoint::LoadResult unusable(const std::string &detail) {
 bool refuse(std::string *detail, const std::string &reason) {
   *detail = reason;
   return false;
+}
+
+// The bound a walk of `tree` stops before: just above the largest key it
+// holds at the call, or nullopt when it holds none.
+std::optional<std::string> scan_end(index::MasstreeIndex &tree) {
+  std::optional<std::string> end;
+  tree.ScanReverse({}, std::nullopt,
+                   [&end](std::string_view key, IndexRecord &) {
+                     end.emplace(key);
+                     end->push_back('\0');
+                     return true;
+                   });
+  return end;
 }
 
 }  // namespace
@@ -512,30 +526,38 @@ bool EpochScanCheckpoint::CaptureTable(Table &table, ChunkWriter &writer,
   // callback returns true to stop). The walk also serves the segment pool,
   // which keeps preparation off the logger thread.
   uint64_t walked = 0;
-  table.GetPrimaryIndex().ForEach([&](std::string_view key, IndexRecord &item) {
-    if (++walked % kRowsPerPoolCheck == 0) logger_.wal().PrepareSegment();
-    LogRecord::Write write;
-    switch (CapturePrimaryRow(table_id, key, static_cast<RowRecord &>(item),
-                              stats.start_epoch, write,
-                              stats.version_retries)) {
-      case CaptureResult::kTaken:
-        ++stats.primary_rows;
-        if (!writer.add(std::move(write))) return true;
-        break;
-      case CaptureResult::kSkipped:
-        break;
-      case CaptureResult::kUnstable:
-        unstable_rows.emplace_back(key.data(), key.size());
-        break;
-    }
-    return false;
-  });
+  // Every key above a walk's end was inserted after the barrier, above the
+  // start epoch.
+  const std::optional<std::string> rows_end = scan_end(table.GetPrimaryIndex());
+  if (rows_end) {
+    table.GetPrimaryIndex().Scan(
+        {}, *rows_end, [&](std::string_view key, IndexRecord &item) {
+          if (++walked % kRowsPerPoolCheck == 0) logger_.wal().PrepareSegment();
+          LogRecord::Write write;
+          switch (CapturePrimaryRow(
+              table_id, key, static_cast<RowRecord &>(item), stats.start_epoch,
+              write, stats.version_retries)) {
+            case CaptureResult::kTaken:
+              ++stats.primary_rows;
+              if (!writer.add(std::move(write))) return true;
+              break;
+            case CaptureResult::kSkipped:
+              break;
+            case CaptureResult::kUnstable:
+              unstable_rows.emplace_back(key.data(), key.size());
+              break;
+          }
+          return false;
+        });
+  }
 
   // Capture every secondary posting list the same way.
   table.ForEachSecondaryIndex(
       [&](const std::string &index_name, index::SecondaryIndex &index) {
         if (writer.failed) return;
-        index.tree.ForEach([&](std::string_view key, IndexRecord &item) {
+        const std::optional<std::string> end = scan_end(index.tree);
+        if (!end) return;
+        index.tree.Scan({}, *end, [&](std::string_view key, IndexRecord &item) {
           if (++walked % kRowsPerPoolCheck == 0) logger_.wal().PrepareSegment();
           LogRecord::Write write;
           switch (CaptureSecondaryEntry(table_id, index, key, item,
