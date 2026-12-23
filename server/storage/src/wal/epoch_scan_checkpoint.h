@@ -113,7 +113,8 @@ class EpochScanCheckpoint {
   void Start();
 
   /**
-   * @brief Stops the worker, waiting for a capture in progress to finish.
+   * @brief Stops the worker, waiting for a capture in progress to end; that
+   * capture is abandoned at its next stop check.
    */
   void Stop();
 
@@ -193,6 +194,8 @@ class EpochScanCheckpoint {
                                              LogRecord::Write &out,
                                              uint64_t &retries);
   bool CaptureTable(Table &table, ChunkWriter &writer, Stats &stats);
+  bool stopping();
+  bool serve_pool(uint64_t &walked);
   bool Publish(const ChunkWriter &writer, Stats &stats);
   void Loop();
 

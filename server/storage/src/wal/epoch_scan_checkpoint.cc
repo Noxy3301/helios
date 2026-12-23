@@ -394,6 +394,17 @@ void EpochScanCheckpoint::Stop() {
   if (thread_.joinable()) thread_.join();
 }
 
+bool EpochScanCheckpoint::stopping() {
+  std::lock_guard<std::mutex> lock(stop_mutex_);
+  return stop_;
+}
+
+bool EpochScanCheckpoint::serve_pool(uint64_t &walked) {
+  if (++walked % kRowsPerPoolCheck != 0) return false;
+  logger_.wal().PrepareSegment();
+  return stopping();
+}
+
 void EpochScanCheckpoint::Loop() {
   Wal &wal = logger_.wal();
   for (;;) {
@@ -472,15 +483,10 @@ bool EpochScanCheckpoint::RunOnce(Stats *out_stats) {
   // be written out.
   if (abandoned) {
     ::unlink(working_path_.c_str());
-    bool stopping = false;
-    {
-      std::lock_guard<std::mutex> lock(stop_mutex_);
-      stopping = stop_;
-    }
     if (writer.failed) {
       SPDLOG_WARN("Checkpoint {0} abandoned: writing {1} failed (errno {2})",
                   stats.generation, working_path_, writer.error);
-    } else if (stopping) {
+    } else if (stopping()) {
       SPDLOG_INFO("Checkpoint {0} abandoned: the capture thread is stopping",
                   stats.generation);
     } else {
@@ -523,16 +529,17 @@ bool EpochScanCheckpoint::CaptureTable(Table &table, ChunkWriter &writer,
   std::vector<std::pair<std::string, std::string>> unstable_entries;
 
   // Capture every primary record, deferring the keys that stayed locked (the
-  // callback returns true to stop). The walk also serves the segment pool,
-  // which keeps preparation off the logger thread.
+  // callback returns true to stop). Serving the segment pool here keeps its
+  // preparation off the logger thread; a stop request ends the walk.
   uint64_t walked = 0;
+  bool stopped = false;
   // Every key above a walk's end was inserted after the barrier, above the
   // start epoch.
   const std::optional<std::string> rows_end = scan_end(table.GetPrimaryIndex());
   if (rows_end) {
     table.GetPrimaryIndex().Scan(
         {}, *rows_end, [&](std::string_view key, IndexRecord &item) {
-          if (++walked % kRowsPerPoolCheck == 0) logger_.wal().PrepareSegment();
+          if (serve_pool(walked)) return stopped = true;
           LogRecord::Write write;
           switch (CapturePrimaryRow(
               table_id, key, static_cast<RowRecord &>(item), stats.start_epoch,
@@ -550,15 +557,16 @@ bool EpochScanCheckpoint::CaptureTable(Table &table, ChunkWriter &writer,
           return false;
         });
   }
+  if (stopped) return false;
 
   // Capture every secondary posting list the same way.
   table.ForEachSecondaryIndex(
       [&](const std::string &index_name, index::SecondaryIndex &index) {
-        if (writer.failed) return;
+        if (writer.failed || stopped) return;
         const std::optional<std::string> end = scan_end(index.tree);
         if (!end) return;
         index.tree.Scan({}, *end, [&](std::string_view key, IndexRecord &item) {
-          if (++walked % kRowsPerPoolCheck == 0) logger_.wal().PrepareSegment();
+          if (serve_pool(walked)) return stopped = true;
           LogRecord::Write write;
           switch (CaptureSecondaryEntry(table_id, index, key, item,
                                         stats.start_epoch, write,
@@ -577,19 +585,15 @@ bool EpochScanCheckpoint::CaptureTable(Table &table, ChunkWriter &writer,
           return false;
         });
       });
-  if (writer.failed) return false;
+  if (writer.failed || stopped) return false;
 
   // Retry pass: resolve the deferred keys again and copy what has settled.
   // Rows held by a writer for the whole spin are resolved again by key: the
   // record they were in may have been purged and replaced meanwhile, and a
   // pointer kept across the pass would name the old one.
-  bool stopped = false;
   for (unsigned round = 0; round < kRetryRounds; ++round) {
     if (unstable_rows.empty() && unstable_entries.empty()) break;
-    {
-      std::lock_guard<std::mutex> lock(stop_mutex_);
-      stopped = stop_;
-    }
+    stopped = stopping();
     if (stopped) break;
     std::this_thread::sleep_for(kRetryPause);
     logger_.wal().PrepareSegment();
