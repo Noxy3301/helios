@@ -308,7 +308,12 @@ int ha_helios::external_lock(THD *thd, int lock_type) {
 
   // get_transaction() will automatically start the transaction if needed
   HeliosTransaction *tx = get_transaction(thd);
+  // Every statement registers, so a failed one reaches helios_abort().
+  trans_register_ha(thd, false, ht, nullptr);
   if (tx != nullptr) {
+    // A trigger or stored function is rolled back with its outer statement.
+    if (thd->in_sub_stmt == 0)
+      tx->mark_stmt_start(static_cast<uint64_t>(thd->query_id));
     const LEX_CSTRING &q = thd->query();
     if (srv_rpc_trace && q.str != nullptr && q.length > 0) {
       tx->on_stmt_boundary(std::string(q.str, q.length));
@@ -405,7 +410,7 @@ static int helios_commit(handlerton *hton, THD *thd, bool all) {
 /**
  * implementation of rollback for helios_hton
  */
-static int helios_abort(handlerton *hton, THD *thd, bool) {
+static int helios_abort(handlerton *hton, THD *thd, bool all) {
   HeliosThdCtx *&ctx =
       *reinterpret_cast<HeliosThdCtx **>(thd_ha_data(thd, hton));
 
@@ -413,6 +418,13 @@ static int helios_abort(handlerton *hton, THD *thd, bool) {
   if (ctx == nullptr || ctx->tx == nullptr)
     return 0;
 
+  // The write buffer cannot drop one statement's writes, so a failed statement
+  // that buffered any fails its whole transaction at the next statement or
+  // COMMIT.
+  if (!all && !ctx->tx->is_a_single_statement()) {
+    if (ctx->tx->stmt_buffered_writes()) ctx->tx->set_status_to_abort();
+    return 0;
+  }
   ctx->tx->set_status_to_abort();
   (void)ctx->tx->end_transaction();
   ctx->tx = nullptr;

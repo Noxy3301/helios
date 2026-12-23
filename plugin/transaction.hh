@@ -177,6 +177,18 @@ public:
 
   inline bool is_a_single_statement() const { return !isTransaction; }
 
+  // Marks the write buffer at the first call of each top-level statement,
+  // keyed by thd->query_id, so a failed statement can tell whether it
+  // buffered a write.
+  void mark_stmt_start(uint64_t query_id) {
+    if (stmt_query_id_ == query_id) return;
+    stmt_query_id_ = query_id;
+    stmt_write_start_ = write_buffer_ops_.size();
+  }
+  bool stmt_buffered_writes() const {
+    return write_buffer_ops_.size() != stmt_write_start_;
+  }
+
   void add_rowcount_delta(Helios_share *share, const std::string &table_name, int64_t delta);
   int64_t peek_rowcount_delta(const Helios_share *share) const;
 
@@ -197,6 +209,8 @@ private:
   bool registered_{false};
   bool tx_plan_used_{false};
   uint64_t stmt_plan_query_id_{0};
+  uint64_t stmt_query_id_{0};
+  size_t stmt_write_start_{0};
   bool stmt_prefetch_done_{false};
   std::unordered_set<const void*> stmt_plan_roots_;
   std::unordered_set<std::string> index_tail_tables_;
