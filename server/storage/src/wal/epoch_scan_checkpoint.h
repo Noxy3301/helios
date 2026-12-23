@@ -14,6 +14,7 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <vector>
 
 #include "helios/config.h"
 
@@ -33,6 +34,9 @@ class Framework;
 namespace index {
 struct SecondaryIndex;
 }  // namespace index
+namespace pax {
+struct IndexDefinition;
+}  // namespace pax
 
 namespace wal {
 
@@ -76,6 +80,8 @@ class EpochScanCheckpoint {
     uint64_t secondary_entries{0};
     uint64_t checkpoint_bytes{0};
     uint64_t version_retries{0};
+    // Index records visited by the walks.
+    uint64_t walked{0};
     int64_t barrier_ms{0};
     int64_t scan_ms{0};
     int64_t write_ms{0};
@@ -163,39 +169,36 @@ class EpochScanCheckpoint {
   static constexpr uint32_t kMagic = 0x504b4348;  // "HCKP"
   static constexpr uint16_t kFlags = 0;
   static constexpr size_t kHeaderSize = 66;
-  // The writes a chunk gathers before it is written, by estimated size, which
-  // bounds what a capture and a recovery hold in memory.
+  // The encoded bytes at which a chunk is flushed.
   static constexpr size_t kChunkBytes = 32 * 1024 * 1024;
 
  private:
-  /**
-   * @brief What one attempt at one row produced.
-   *
-   * @details kTaken: a stable version was copied.
-   * kSkipped: the absent flag was set, or the version is above the start
-   * epoch and is left to the log.
-   * kUnstable: no stable version was obtained within the retry limit.
-   */
-  enum class CaptureResult { kTaken, kSkipped, kUnstable };
-
   struct ChunkWriter;
+  struct IndexRef;
 
-  static CaptureResult CapturePrimaryRow(uint32_t table_id,
-                                         std::string_view key,
-                                         const RowRecord &item,
-                                         EpochNumber start_epoch,
-                                         LogRecord::Write &out,
-                                         uint64_t &retries);
-  static CaptureResult CaptureSecondaryEntry(uint32_t table_id,
-                                             const index::SecondaryIndex &index,
-                                             std::string_view key,
-                                             const IndexRecord &item,
-                                             EpochNumber start_epoch,
-                                             LogRecord::Write &out,
-                                             uint64_t &retries);
+  static IndexRef find_index(Table &table,
+                             const pax::IndexDefinition *secondary);
+
+  static bool CapturePrimaryRow(std::string_view key, const RowRecord &item,
+                                ChunkWriter &writer, Stats &stats);
+  static bool CaptureSecondaryEntry(const index::SecondaryIndex &index,
+                                    std::string_view key,
+                                    const IndexRecord &item,
+                                    ChunkWriter &writer, Stats &stats);
+  static bool Capture(const IndexRef &index, std::string_view key,
+                      const IndexRecord &item, ChunkWriter &writer,
+                      Stats &stats);
+
   bool CaptureTable(Table &table, ChunkWriter &writer, Stats &stats);
+  bool CaptureIndex(Table &table, const pax::IndexDefinition *secondary,
+                    ChunkWriter &writer, Stats &stats);
+  bool WalkIndex(Table &table, const pax::IndexDefinition *secondary,
+                 ChunkWriter &writer, Stats &stats,
+                 std::vector<std::string> &unsettled);
+  bool RetryKeys(Table &table, const pax::IndexDefinition *secondary,
+                 ChunkWriter &writer, Stats &stats,
+                 std::vector<std::string> &unsettled);
   bool stopping();
-  bool serve_pool(uint64_t &walked);
   bool Publish(const ChunkWriter &writer, Stats &stats);
   void Loop();
 

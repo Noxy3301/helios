@@ -798,8 +798,9 @@ bool CommitTraffic(helios::storage::Database &db, const char *table,
 // While the worker captures, the logger prepares a segment only on a miss, and
 // the worker's walk over a secondary index keeps the pool served too.
 TEST_F(EpochScanCheckpointTest, TheSecondaryWalkServesTheSegmentPool) {
-  // Twice the capture's pool-check interval, so the secondary walk passes it.
-  constexpr uint64_t kRows = 2 * 4096;
+  // Longer than two of the walk's pauses, so the secondary walk pauses too, and
+  // not a multiple of one, so the primary walk does not pause at its last row.
+  constexpr uint64_t kRows = 2 * 4096 + 1024;
   constexpr const char *kTraffic = "traffic";
   const std::string value(32 * 1024, 't');
 
