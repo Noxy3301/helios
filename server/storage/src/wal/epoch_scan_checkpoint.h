@@ -43,9 +43,9 @@ class Logger;
  * running.
  *
  * The scan starts after a barrier, so every commit at or below the start epoch
- * is already in memory; rows committed during the scan may be captured too, and
- * recovery resolves that mixture by applying the checkpoint under the log's own
- * newest-transaction-id-wins rule and replaying everything above the start
+ * is already in memory. Versions above it are left to the log, except UNIQUE
+ * entries, and recovery applies the checkpoint under the log's own
+ * newest-transaction-id-wins rule and replays everything above the start
  * epoch. Each row's copy is torn-free under the read path's version protocol,
  * and the checkpoint is published only once the log covers every epoch the scan
  * could have observed. A published checkpoint names where the redo starts, and
@@ -170,7 +170,8 @@ class EpochScanCheckpoint {
    * @brief What one attempt at one row produced.
    *
    * @details kTaken: a stable version was copied.
-   * kSkipped: the absent flag was set.
+   * kSkipped: the absent flag was set, or the version is above the start
+   * epoch and is left to the log.
    * kUnstable: no stable version was obtained within the retry limit.
    */
   enum class CaptureResult { kTaken, kSkipped, kUnstable };
@@ -180,12 +181,14 @@ class EpochScanCheckpoint {
   static CaptureResult CapturePrimaryRow(uint32_t table_id,
                                          std::string_view key,
                                          const RowRecord &item,
+                                         EpochNumber start_epoch,
                                          LogRecord::Write &out,
                                          uint64_t &retries);
   static CaptureResult CaptureSecondaryEntry(uint32_t table_id,
                                              const index::SecondaryIndex &index,
                                              std::string_view key,
                                              const IndexRecord &item,
+                                             EpochNumber start_epoch,
                                              LogRecord::Write &out,
                                              uint64_t &retries);
   bool CaptureTable(Table &table, ChunkWriter &writer, Stats &stats);

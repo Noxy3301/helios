@@ -263,12 +263,17 @@ const char *EpochScanCheckpoint::WorkingFileName() {
  * unstable rather than skipped, since its holder may abort and leave no record
  * of the value.
  *
+ * A version above the start epoch is skipped. Only Commit publishes one, and
+ * it logs the whole row under the same word in a frame of that epoch, which
+ * recovery replays and the publish waits for.
+ *
  * @param retries Incremented once per rejected attempt.
- * @return kTaken, kSkipped when the absent flag is set, or kUnstable.
+ * @return kTaken, kSkipped when the absent flag is set or the version is above
+ * `start_epoch`, or kUnstable.
  */
 EpochScanCheckpoint::CaptureResult EpochScanCheckpoint::CapturePrimaryRow(
     uint32_t table_id, std::string_view key, const RowRecord &item,
-    LogRecord::Write &out, uint64_t &retries) {
+    EpochNumber start_epoch, LogRecord::Write &out, uint64_t &retries) {
   for (unsigned attempt = 0; attempt < kSpinAttempts; ++attempt) {
     const Tidword observed = item.transaction_id.load();
     if (observed.lock) {
@@ -277,7 +282,8 @@ EpochScanCheckpoint::CaptureResult EpochScanCheckpoint::CapturePrimaryRow(
       continue;
     }
     HELIOS_DEBUG_SYNC("checkpoint.before_row_copy");
-    if (observed.absent) return EpochScanCheckpoint::CaptureResult::kSkipped;
+    if (observed.absent || observed.epoch > start_epoch)
+      return EpochScanCheckpoint::CaptureResult::kSkipped;
     std::string bytes = item.CopyValue();
     if (item.transaction_id.load() != observed) {
       ++retries;
@@ -300,12 +306,19 @@ EpochScanCheckpoint::CaptureResult EpochScanCheckpoint::CapturePrimaryRow(
  * expands it into adds and then applies the log's own adds and removes by
  * transaction id. A live record's list is its one primary key.
  *
+ * A non-unique record above the start epoch is skipped as a row is: its last
+ * logged delta decides it. A live UNIQUE one is taken at any epoch, since a
+ * commit whose only change to it removes a primary key it does not hold
+ * republishes it and logs only that removal.
+ *
  * @param retries Incremented once per rejected attempt.
- * @return kTaken, kSkipped when the absent flag is set, or kUnstable.
+ * @return kTaken, kSkipped when the absent flag is set or the record is left
+ * to the log, or kUnstable.
  */
 EpochScanCheckpoint::CaptureResult EpochScanCheckpoint::CaptureSecondaryEntry(
     uint32_t table_id, const index::SecondaryIndex &index, std::string_view key,
-    const IndexRecord &item, LogRecord::Write &out, uint64_t &retries) {
+    const IndexRecord &item, EpochNumber start_epoch, LogRecord::Write &out,
+    uint64_t &retries) {
   for (unsigned attempt = 0; attempt < kSpinAttempts; ++attempt) {
     const Tidword observed = item.transaction_id.load();
     if (observed.lock) {
@@ -314,6 +327,10 @@ EpochScanCheckpoint::CaptureResult EpochScanCheckpoint::CaptureSecondaryEntry(
       continue;
     }
     if (observed.absent) return EpochScanCheckpoint::CaptureResult::kSkipped;
+    if (index.constraint != IndexConstraint::kUnique &&
+        observed.epoch > start_epoch) {
+      return EpochScanCheckpoint::CaptureResult::kSkipped;
+    }
     const auto [secondary_key, primary_key] =
         index::split_entry(index, key, item);
     if (item.transaction_id.load() != observed) {
@@ -499,7 +516,8 @@ bool EpochScanCheckpoint::CaptureTable(Table &table, ChunkWriter &writer,
     if (++walked % kRowsPerPoolCheck == 0) logger_.wal().PrepareSegment();
     LogRecord::Write write;
     switch (CapturePrimaryRow(table_id, key, static_cast<RowRecord &>(item),
-                              write, stats.version_retries)) {
+                              stats.start_epoch, write,
+                              stats.version_retries)) {
       case CaptureResult::kTaken:
         ++stats.primary_rows;
         if (!writer.add(std::move(write))) return true;
@@ -520,7 +538,8 @@ bool EpochScanCheckpoint::CaptureTable(Table &table, ChunkWriter &writer,
         index.tree.ForEach([&](std::string_view key, IndexRecord &item) {
           if (++walked % kRowsPerPoolCheck == 0) logger_.wal().PrepareSegment();
           LogRecord::Write write;
-          switch (CaptureSecondaryEntry(table_id, index, key, item, write,
+          switch (CaptureSecondaryEntry(table_id, index, key, item,
+                                        stats.start_epoch, write,
                                         stats.version_retries)) {
             case CaptureResult::kTaken:
               ++stats.secondary_entries;
@@ -558,7 +577,7 @@ bool EpochScanCheckpoint::CaptureTable(Table &table, ChunkWriter &writer,
       auto *item = static_cast<RowRecord *>(table.GetPrimaryIndex().Get(key));
       if (item == nullptr) continue;
       LogRecord::Write write;
-      switch (CapturePrimaryRow(table_id, key, *item, write,
+      switch (CapturePrimaryRow(table_id, key, *item, stats.start_epoch, write,
                                 stats.version_retries)) {
         case CaptureResult::kTaken:
           ++stats.primary_rows;
@@ -580,7 +599,8 @@ bool EpochScanCheckpoint::CaptureTable(Table &table, ChunkWriter &writer,
       IndexRecord *item = index->tree.Get(key);
       if (item == nullptr) continue;
       LogRecord::Write write;
-      switch (CaptureSecondaryEntry(table_id, *index, key, *item, write,
+      switch (CaptureSecondaryEntry(table_id, *index, key, *item,
+                                    stats.start_epoch, write,
                                     stats.version_retries)) {
         case CaptureResult::kTaken:
           ++stats.secondary_entries;
