@@ -16,7 +16,7 @@
 #include <chrono>
 #include <cstring>
 #include <filesystem>
-#include <msgpack.hpp>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -41,7 +41,7 @@ using Clock = std::chrono::steady_clock;
 
 // How many times one row is re-read before it is set aside for the retry
 // pass: a short spin covers a writer's install, and a longer wait belongs to
-// the pass that runs without holding up the rest of the table.
+// the pass that runs without holding up the rest of the index.
 constexpr unsigned kSpinAttempts = 64;
 // The retry pass gives up eventually rather than scanning forever, because a
 // row that never settles means the checkpoint cannot be written at all.
@@ -52,7 +52,8 @@ constexpr auto kRetryPause = std::chrono::milliseconds(25);
 constexpr auto kDurabilityWait = std::chrono::seconds(60);
 // How soon a durability wait looks at the segment pool again.
 constexpr auto kPoolPoll = std::chrono::milliseconds(1);
-constexpr uint64_t kRowsPerPoolCheck = 4096;
+// How many records a walk visits before it pauses.
+constexpr uint64_t kRowsPerPause = 4096;
 
 // Checkpoint header fields, in bytes from the start of the file. The magic word
 // opens it at offset 0 and the header checksum closes it at `kHeaderSize - 4`.
@@ -67,6 +68,9 @@ constexpr size_t kOffPayloadSize = 38;
 constexpr size_t kOffRedoSegment = 46;
 constexpr size_t kOffRedoOffset = 54;
 constexpr size_t kChunkPrefixSize = 8;
+// A chunk's payload opens with `[u32 table_id][u32 index_id]`, index 0 for the
+// primary rows, and holds records `[u16 len][key][u64 tid][u32 len][value]`.
+constexpr size_t kChunkScopeSize = 8;
 
 void PutLe16(uint8_t *out, uint16_t value) {
   out[0] = static_cast<uint8_t>(value & 0xffu);
@@ -192,46 +196,160 @@ bool refuse(std::string *detail, const std::string &reason) {
   return false;
 }
 
+// The bound a walk of `tree` stops before: just above the largest key it
+// holds at the call, or nullopt when it holds none.
+std::optional<std::string> scan_end(index::MasstreeIndex &tree) {
+  std::optional<std::string> end;
+  tree.ScanReverse({}, std::nullopt,
+                   [&end](std::string_view key, IndexRecord &) {
+                     end.emplace(key);
+                     end->push_back('\0');
+                     return true;
+                   });
+  return end;
+}
+
+// Scans `tree` from `from` to below `end` until `visit` returns true, and
+// moves `from` just above the key it stopped at. Returns whether it stopped.
+bool scan_from(
+    index::MasstreeIndex &tree, std::string &from, const std::string &end,
+    const std::function<bool(std::string_view, IndexRecord &)> &visit) {
+  bool stopped = false;
+  tree.Scan(from, end, [&](std::string_view key, IndexRecord &item) {
+    if (!visit(key, item)) return false;
+    from.assign(key.data(), key.size());
+    from.push_back('\0');
+    stopped = true;
+    return true;
+  });
+  return stopped;
+}
+
+// Reads a chunk's payload front to back; a read past its end clears ok.
+struct ChunkReader {
+  const uint8_t *p;
+  const uint8_t *end;
+  bool ok = true;
+
+  const uint8_t *take(size_t n) {
+    if (!ok || static_cast<size_t>(end - p) < n) {
+      ok = false;
+      return nullptr;
+    }
+    const uint8_t *at = p;
+    p += n;
+    return at;
+  }
+  uint16_t u16() {
+    const uint8_t *at = take(2);
+    return at ? GetLe16(at) : 0;
+  }
+  uint32_t u32() {
+    const uint8_t *at = take(4);
+    return at ? GetLe32(at) : 0;
+  }
+  uint64_t u64() {
+    const uint8_t *at = take(8);
+    return at ? GetLe64(at) : 0;
+  }
+  std::string_view bytes(size_t n) {
+    const uint8_t *at = take(n);
+    if (at == nullptr) return {};
+    return {reinterpret_cast<const char *>(at), n};
+  }
+};
+
+// Reads one chunk's entries back as the writes recovery replays: a row as a
+// primary write, an index record as a list of its one primary key.
+bool parse_chunk(const std::vector<uint8_t> &payload,
+                 std::vector<LogRecord::Write> &writes) {
+  ChunkReader in{payload.data(), payload.data() + payload.size()};
+  const uint32_t table_id = in.u32();
+  const uint32_t index_id = in.u32();
+  while (in.ok && in.p != in.end) {
+    LogRecord::Write &write = writes.emplace_back();
+    write.key = in.bytes(in.u16());
+    write.transaction_id = Tidword(in.u64());
+    const std::string_view value = in.bytes(in.u32());
+    write.table_id = table_id;
+    if (index_id == 0) {
+      write.buffer = value;
+      continue;
+    }
+    write.index_id = index_id;
+    write.primary_keys.emplace_back(value);
+    write.secondary_op = SecondaryIndexOp::kFull;
+  }
+  return in.ok;
+}
+
 }  // namespace
 
 /**
- * @brief Gathers a capture's writes into chunks of the working file, each
+ * @brief Gathers a capture's records into chunks of the working file, each
  *        `[u32 payload_len][u32 crc32c of payload][payload]`.
  *
- * @details The payload is one packed LogRecord. The descriptor stays owned by
- * the caller, and `off` is where the next chunk goes.
+ * @details Each chunk holds the records of one index. A record holds a row's
+ * key and bytes, or a secondary key and its primary key. The descriptor stays
+ * owned by the caller, and `off` is where the next chunk goes.
  */
 struct EpochScanCheckpoint::ChunkWriter {
   int fd;
-  LogRecord record{};
-  size_t estimate{0};
+  std::string buf = std::string(kChunkPrefixSize + kChunkScopeSize, '\0');
+  uint32_t table_id{0};
+  uint32_t index_id{0};
+  size_t mark{0};
+  size_t value_at{0};
   uint64_t off{kHeaderSize};
   bool failed{false};
   int error{0};
 
-  // Returns false when the chunk this write completed could not be written.
-  bool add(LogRecord::Write &&write) {
-    estimate +=
-        sizeof(LogRecord::Write) + write.key.size() + write.buffer.size();
-    for (const auto &pk : write.primary_keys) estimate += pk.size();
-    record.writes.emplace_back(std::move(write));
-    return estimate < kChunkBytes || flush();
+  // Names the index the next records belong to; index id 0 is primary.
+  // The records gathered for another index are written out first.
+  bool set_scope(uint32_t table, uint32_t index) {
+    if (table == table_id && index == index_id) return true;
+    if (!flush()) return false;
+    table_id = table;
+    index_id = index;
+    auto *scope = reinterpret_cast<uint8_t *>(&buf[kChunkPrefixSize]);
+    PutLe32(scope, table);
+    PutLe32(scope + sizeof(uint32_t), index);
+    return true;
   }
 
-  bool flush() {
-    if (record.writes.empty()) return true;
-    msgpack::sbuffer payload;
-    msgpack::pack(payload, record);
+  // Opens a record with room for `len` bytes of value at the pointer it
+  // returns, which stays valid until finish or drop.
+  std::byte *start(std::string_view key, Tidword tid, size_t len) {
+    mark = buf.size();
+    buf.resize(mark + sizeof(uint16_t));
+    PutLe16(reinterpret_cast<uint8_t *>(&buf[mark]),
+            static_cast<uint16_t>(key.size()));
+    buf.append(key);
+    const size_t at = buf.size();
+    value_at = at + sizeof(uint64_t) + sizeof(uint32_t);
+    buf.resize(value_at + len);
+    PutLe64(reinterpret_cast<uint8_t *>(&buf[at]), tid.obj);
+    return reinterpret_cast<std::byte *>(&buf[value_at]);
+  }
+  // Keeps the open record with the first `len` bytes of its room.
+  void finish(size_t len) {
+    PutLe32(reinterpret_cast<uint8_t *>(&buf[value_at - sizeof(uint32_t)]),
+            static_cast<uint32_t>(len));
+    buf.resize(value_at + len);
+  }
+  void drop() { buf.resize(mark); }
+  bool full() const { return buf.size() >= kChunkBytes; }
 
+  bool flush() {
+    if (buf.size() == kChunkPrefixSize + kChunkScopeSize) return true;
+    auto *prefix = reinterpret_cast<uint8_t *>(buf.data());
+    const size_t payload = buf.size() - kChunkPrefixSize;
     Crc32c crc;
-    crc.Update(payload.data(), payload.size());
-    uint8_t prefix[kChunkPrefixSize];
-    PutLe32(prefix, static_cast<uint32_t>(payload.size()));
+    crc.Update(prefix + kChunkPrefixSize, payload);
+    PutLe32(prefix, static_cast<uint32_t>(payload));
     PutLe32(prefix + sizeof(uint32_t), crc.Finish());
 
-    bool written =
-        WriteAll(fd, prefix, sizeof(prefix), off) &&
-        WriteAll(fd, payload.data(), payload.size(), off + sizeof(prefix));
+    bool written = WriteAll(fd, buf.data(), buf.size(), off);
     // Sync per chunk: a single sync of the whole file stalls the log on the
     // same device.
     while (written && ::fdatasync(fd) != 0) {
@@ -243,12 +361,28 @@ struct EpochScanCheckpoint::ChunkWriter {
       return false;
     }
 
-    off += sizeof(prefix) + payload.size();
-    record.writes.clear();
-    estimate = 0;
+    off += buf.size();
+    buf.resize(kChunkPrefixSize + kChunkScopeSize);
     return true;
   }
 };
+
+// One index of a table; `secondary` is null for the primary.
+struct EpochScanCheckpoint::IndexRef {
+  index::MasstreeIndex *tree;
+  const index::SecondaryIndex *secondary;
+};
+
+// Looks an index up; `tree` is null when a secondary index is gone. DROP INDEX
+// may free a secondary index once this thread releases its Masstree epoch, so
+// callers look it up again after that.
+EpochScanCheckpoint::IndexRef EpochScanCheckpoint::find_index(
+    Table &table, const pax::IndexDefinition *secondary) {
+  if (secondary == nullptr) return {&table.GetPrimaryIndex(), nullptr};
+  index::SecondaryIndex *index = table.GetSecondaryIndex(secondary->name);
+  if (index == nullptr || index->id != secondary->id) return {nullptr, nullptr};
+  return {&index->tree, index};
+}
 
 const char *EpochScanCheckpoint::CheckpointFileName() { return "checkpoint"; }
 const char *EpochScanCheckpoint::WorkingFileName() {
@@ -263,34 +397,36 @@ const char *EpochScanCheckpoint::WorkingFileName() {
  * unstable rather than skipped, since its holder may abort and leave no record
  * of the value.
  *
- * @param retries Incremented once per rejected attempt.
- * @return kTaken, kSkipped when the absent flag is set, or kUnstable.
+ * A version above the start epoch is skipped. Only Commit publishes one, and
+ * it logs the whole row under the same word in a frame of that epoch, which
+ * recovery replays and the publish waits for.
+ *
+ * @return False when no stable version was seen, so the caller retries the key.
  */
-EpochScanCheckpoint::CaptureResult EpochScanCheckpoint::CapturePrimaryRow(
-    uint32_t table_id, std::string_view key, const RowRecord &item,
-    LogRecord::Write &out, uint64_t &retries) {
+bool EpochScanCheckpoint::CapturePrimaryRow(std::string_view key,
+                                            const RowRecord &item,
+                                            ChunkWriter &writer, Stats &stats) {
   for (unsigned attempt = 0; attempt < kSpinAttempts; ++attempt) {
     const Tidword observed = item.transaction_id.load();
     if (observed.lock) {
-      ++retries;
+      ++stats.version_retries;
       _mm_pause();
       continue;
     }
     HELIOS_DEBUG_SYNC("checkpoint.before_row_copy");
-    if (observed.absent) return EpochScanCheckpoint::CaptureResult::kSkipped;
-    std::string bytes = item.CopyValue();
+    if (observed.absent || observed.epoch > stats.start_epoch) return true;
+    const size_t len = item.size();
+    const size_t got = item.GatherInto(writer.start(key, observed, len), len);
     if (item.transaction_id.load() != observed) {
-      ++retries;
+      writer.drop();
+      ++stats.version_retries;
       continue;
     }
-    out.key.assign(key.data(), key.size());
-    out.buffer = std::move(bytes);
-    out.transaction_id = observed;
-    out.table_id = table_id;
-    out.secondary_op = SecondaryIndexOp::kNone;
-    return EpochScanCheckpoint::CaptureResult::kTaken;
+    writer.finish(got);
+    ++stats.primary_rows;
+    return true;
   }
-  return EpochScanCheckpoint::CaptureResult::kUnstable;
+  return false;
 }
 
 /**
@@ -300,36 +436,54 @@ EpochScanCheckpoint::CaptureResult EpochScanCheckpoint::CapturePrimaryRow(
  * expands it into adds and then applies the log's own adds and removes by
  * transaction id. A live record's list is its one primary key.
  *
- * @param retries Incremented once per rejected attempt.
- * @return kTaken, kSkipped when the absent flag is set, or kUnstable.
+ * A non-unique record above the start epoch is skipped as a row is: its last
+ * logged delta decides it. A live UNIQUE one is taken at any epoch, since a
+ * commit whose only change to it removes a primary key it does not hold
+ * republishes it and logs only that removal.
+ *
+ * @return False when no stable version was seen, so the caller retries the key.
  */
-EpochScanCheckpoint::CaptureResult EpochScanCheckpoint::CaptureSecondaryEntry(
-    uint32_t table_id, const index::SecondaryIndex &index, std::string_view key,
-    const IndexRecord &item, LogRecord::Write &out, uint64_t &retries) {
+bool EpochScanCheckpoint::CaptureSecondaryEntry(
+    const index::SecondaryIndex &index, std::string_view key,
+    const IndexRecord &item, ChunkWriter &writer, Stats &stats) {
   for (unsigned attempt = 0; attempt < kSpinAttempts; ++attempt) {
     const Tidword observed = item.transaction_id.load();
     if (observed.lock) {
-      ++retries;
+      ++stats.version_retries;
       _mm_pause();
       continue;
     }
-    if (observed.absent) return EpochScanCheckpoint::CaptureResult::kSkipped;
+    if (observed.absent) return true;
+    if (index.constraint != IndexConstraint::kUnique &&
+        observed.epoch > stats.start_epoch) {
+      return true;
+    }
     const auto [secondary_key, primary_key] =
         index::split_entry(index, key, item);
     if (item.transaction_id.load() != observed) {
-      ++retries;
+      ++stats.version_retries;
       continue;
     }
     // The log keys a secondary write by the secondary key alone.
-    out.key.assign(secondary_key);
-    out.transaction_id = observed;
-    out.table_id = table_id;
-    out.index_id = index.id;
-    out.primary_keys.emplace_back(primary_key);
-    out.secondary_op = SecondaryIndexOp::kFull;
-    return EpochScanCheckpoint::CaptureResult::kTaken;
+    std::memcpy(writer.start(secondary_key, observed, primary_key.size()),
+                primary_key.data(), primary_key.size());
+    writer.finish(primary_key.size());
+    ++stats.secondary_entries;
+    return true;
   }
-  return EpochScanCheckpoint::CaptureResult::kUnstable;
+  return false;
+}
+
+// Copies one record of `index`. True when the key needs no retry: its record
+// was copied, is absent, or is left to the log.
+bool EpochScanCheckpoint::Capture(const IndexRef &index, std::string_view key,
+                                  const IndexRecord &item, ChunkWriter &writer,
+                                  Stats &stats) {
+  if (index.secondary == nullptr) {
+    return CapturePrimaryRow(key, static_cast<const RowRecord &>(item), writer,
+                             stats);
+  }
+  return CaptureSecondaryEntry(*index.secondary, key, item, writer, stats);
 }
 
 EpochScanCheckpoint::EpochScanCheckpoint(const Config &config,
@@ -361,6 +515,11 @@ void EpochScanCheckpoint::Stop() {
   }
   logger_.wal().StopWorker();
   if (thread_.joinable()) thread_.join();
+}
+
+bool EpochScanCheckpoint::stopping() {
+  std::lock_guard<std::mutex> lock(stop_mutex_);
+  return stop_;
 }
 
 void EpochScanCheckpoint::Loop() {
@@ -415,7 +574,6 @@ bool EpochScanCheckpoint::RunOnce(Stats *out_stats) {
     return false;
   }
   ChunkWriter writer{file.fd};
-  writer.record.epoch = stats.start_epoch;
 
   // Walk every table.
   const auto scan_begin = Clock::now();
@@ -425,10 +583,6 @@ bool EpochScanCheckpoint::RunOnce(Stats *out_stats) {
     if (!CaptureTable(table, writer, stats)) abandoned = true;
   });
 
-  // Drop the epoch pin the walk held; record the scan time and the end
-  // epoch. Ending the reclamation critical section the pass held open from
-  // its first walk is what lets a row retired during it be freed: no index
-  // reclaims anything while a thread is inside a Masstree RCU enrolment.
   index::release_thread_epoch();
 
   if (!abandoned && !writer.flush()) abandoned = true;
@@ -441,15 +595,10 @@ bool EpochScanCheckpoint::RunOnce(Stats *out_stats) {
   // be written out.
   if (abandoned) {
     ::unlink(working_path_.c_str());
-    bool stopping = false;
-    {
-      std::lock_guard<std::mutex> lock(stop_mutex_);
-      stopping = stop_;
-    }
     if (writer.failed) {
       SPDLOG_WARN("Checkpoint {0} abandoned: writing {1} failed (errno {2})",
                   stats.generation, working_path_, writer.error);
-    } else if (stopping) {
+    } else if (stopping()) {
       SPDLOG_INFO("Checkpoint {0} abandoned: the capture thread is stopping",
                   stats.generation);
     } else {
@@ -487,116 +636,100 @@ bool EpochScanCheckpoint::RunOnce(Stats *out_stats) {
 
 bool EpochScanCheckpoint::CaptureTable(Table &table, ChunkWriter &writer,
                                        Stats &stats) {
-  const uint32_t table_id = table.id();
-  std::vector<std::string> unstable_rows;
-  std::vector<std::pair<std::string, std::string>> unstable_entries;
+  if (!CaptureIndex(table, nullptr, writer, stats)) return false;
+  // The epoch keeps the index list alive while the definitions are copied.
+  index::enter_thread_epoch();
+  const std::vector<pax::IndexDefinition> definitions =
+      table.IndexDefinitions();
+  for (const auto &definition : definitions) {
+    if (!CaptureIndex(table, &definition, writer, stats)) return false;
+  }
+  return true;
+}
 
-  // Capture every primary record, deferring the keys that stayed locked (the
-  // callback returns true to stop). The walk also serves the segment pool,
-  // which keeps preparation off the logger thread.
-  uint64_t walked = 0;
-  table.GetPrimaryIndex().ForEach([&](std::string_view key, IndexRecord &item) {
-    if (++walked % kRowsPerPoolCheck == 0) logger_.wal().PrepareSegment();
-    LogRecord::Write write;
-    switch (CapturePrimaryRow(table_id, key, static_cast<RowRecord &>(item),
-                              write, stats.version_retries)) {
-      case CaptureResult::kTaken:
-        ++stats.primary_rows;
-        if (!writer.add(std::move(write))) return true;
-        break;
-      case CaptureResult::kSkipped:
-        break;
-      case CaptureResult::kUnstable:
-        unstable_rows.emplace_back(key.data(), key.size());
-        break;
-    }
+/**
+ * @brief Captures one index of `table`: walks it once, then retries the keys
+ * that gave no stable version.
+ *
+ * @param secondary The secondary index to capture, or null for the primary.
+ * @return False when the capture must be abandoned.
+ */
+bool EpochScanCheckpoint::CaptureIndex(Table &table,
+                                       const pax::IndexDefinition *secondary,
+                                       ChunkWriter &writer, Stats &stats) {
+  // set_scope may write a chunk.
+  index::release_thread_epoch();
+  if (!writer.set_scope(table.id(), secondary ? secondary->id : 0)) {
     return false;
-  });
-
-  // Capture every secondary posting list the same way.
-  table.ForEachSecondaryIndex(
-      [&](const std::string &index_name, index::SecondaryIndex &index) {
-        if (writer.failed) return;
-        index.tree.ForEach([&](std::string_view key, IndexRecord &item) {
-          if (++walked % kRowsPerPoolCheck == 0) logger_.wal().PrepareSegment();
-          LogRecord::Write write;
-          switch (CaptureSecondaryEntry(table_id, index, key, item, write,
-                                        stats.version_retries)) {
-            case CaptureResult::kTaken:
-              ++stats.secondary_entries;
-              if (!writer.add(std::move(write))) return true;
-              break;
-            case CaptureResult::kSkipped:
-              break;
-            case CaptureResult::kUnstable:
-              unstable_entries.emplace_back(
-                  index_name, std::string(key.data(), key.size()));
-              break;
-          }
-          return false;
-        });
-      });
-  if (writer.failed) return false;
-
-  // Retry pass: resolve the deferred keys again and copy what has settled.
-  // Rows held by a writer for the whole spin are resolved again by key: the
-  // record they were in may have been purged and replaced meanwhile, and a
-  // pointer kept across the pass would name the old one.
-  bool stopped = false;
-  for (unsigned round = 0; round < kRetryRounds; ++round) {
-    if (unstable_rows.empty() && unstable_entries.empty()) break;
-    {
-      std::lock_guard<std::mutex> lock(stop_mutex_);
-      stopped = stop_;
-    }
-    if (stopped) break;
-    std::this_thread::sleep_for(kRetryPause);
-    logger_.wal().PrepareSegment();
-
-    std::vector<std::string> rows_left;
-    for (const auto &key : unstable_rows) {
-      auto *item = static_cast<RowRecord *>(table.GetPrimaryIndex().Get(key));
-      if (item == nullptr) continue;
-      LogRecord::Write write;
-      switch (CapturePrimaryRow(table_id, key, *item, write,
-                                stats.version_retries)) {
-        case CaptureResult::kTaken:
-          ++stats.primary_rows;
-          if (!writer.add(std::move(write))) return false;
-          break;
-        case CaptureResult::kSkipped:
-          break;
-        case CaptureResult::kUnstable:
-          rows_left.emplace_back(key);
-          break;
-      }
-    }
-    unstable_rows.swap(rows_left);
-
-    std::vector<std::pair<std::string, std::string>> entries_left;
-    for (const auto &[index_name, key] : unstable_entries) {
-      index::SecondaryIndex *index = table.GetSecondaryIndex(index_name);
-      if (index == nullptr) continue;
-      IndexRecord *item = index->tree.Get(key);
-      if (item == nullptr) continue;
-      LogRecord::Write write;
-      switch (CaptureSecondaryEntry(table_id, *index, key, *item, write,
-                                    stats.version_retries)) {
-        case CaptureResult::kTaken:
-          ++stats.secondary_entries;
-          if (!writer.add(std::move(write))) return false;
-          break;
-        case CaptureResult::kSkipped:
-          break;
-        case CaptureResult::kUnstable:
-          entries_left.emplace_back(index_name, key);
-          break;
-      }
-    }
-    unstable_entries.swap(entries_left);
   }
 
-  return !stopped && unstable_rows.empty() && unstable_entries.empty();
+  std::vector<std::string> unsettled;
+  if (!WalkIndex(table, secondary, writer, stats, unsettled)) return false;
+  for (unsigned round = 0; !unsettled.empty() && round < kRetryRounds;
+       ++round) {
+    if (stopping()) return false;
+    index::release_thread_epoch();
+    std::this_thread::sleep_for(kRetryPause);
+    logger_.wal().PrepareSegment();
+    if (!RetryKeys(table, secondary, writer, stats, unsettled)) return false;
+  }
+  return unsettled.empty();
+}
+
+// Captures every key up to the largest one the index holds now, and adds the
+// keys that gave no stable version to `unsettled`. A key above that bound was
+// inserted after the barrier, so its version is above the start epoch.
+bool EpochScanCheckpoint::WalkIndex(Table &table,
+                                    const pax::IndexDefinition *secondary,
+                                    ChunkWriter &writer, Stats &stats,
+                                    std::vector<std::string> &unsettled) {
+  std::optional<std::string> end;
+  std::string from;
+  for (;;) {
+    const IndexRef index = find_index(table, secondary);
+    if (index.tree == nullptr) return true;
+    if (!end) end = scan_end(*index.tree);
+    if (!end) return true;
+
+    const bool paused = scan_from(
+        *index.tree, from, *end, [&](std::string_view key, IndexRecord &item) {
+          if (!Capture(index, key, item, writer, stats)) {
+            unsettled.emplace_back(key);
+          }
+          ++stats.walked;
+          return writer.full() || stats.walked % kRowsPerPause == 0;
+        });
+    if (!paused) return true;
+
+    // Paused outside the Masstree epoch, so that retired objects can be freed:
+    // write a full chunk, fill the segment pool, and look for a stop request.
+    index::release_thread_epoch();
+    if (writer.full() && !writer.flush()) return false;
+    logger_.wal().PrepareSegment();
+    if (stopping()) return false;
+  }
+}
+
+// Captures the `unsettled` keys that now give a stable version and leaves the
+// rest in it. Each key is looked up again, since its record may have been
+// purged and replaced.
+bool EpochScanCheckpoint::RetryKeys(Table &table,
+                                    const pax::IndexDefinition *secondary,
+                                    ChunkWriter &writer, Stats &stats,
+                                    std::vector<std::string> &unsettled) {
+  std::vector<std::string> left;
+  for (const auto &key : unsettled) {
+    const IndexRef index = find_index(table, secondary);
+    IndexRecord *item = index.tree ? index.tree->Get(key) : nullptr;
+    if (item == nullptr) continue;
+    if (!Capture(index, key, *item, writer, stats)) left.emplace_back(key);
+    if (writer.full()) {
+      index::release_thread_epoch();
+      if (!writer.flush() || stopping()) return false;
+    }
+  }
+  unsettled.swap(left);
+  return true;
 }
 
 bool EpochScanCheckpoint::Publish(const ChunkWriter &writer, Stats &stats) {
@@ -743,7 +876,7 @@ bool EpochScanCheckpoint::ReadChunks(
   uint64_t remaining = GetLe64(size_field);
   off_t off = kHeaderSize;
 
-  // A damaged chunk may ask for too much, and a damaged payload may not unpack.
+  // A damaged chunk may ask for too much.
   try {
     std::vector<uint8_t> payload;
     while (remaining != 0) {
@@ -774,23 +907,15 @@ bool EpochScanCheckpoint::ReadChunks(
         return refuse(detail, "a checkpoint chunk checksum does not hold");
       }
 
-      size_t consumed = 0;
-      auto handle =
-          msgpack::unpack(reinterpret_cast<const char *>(payload.data()),
-                          payload.size(), consumed);
-      // A fresh record per chunk: converting into a used one keeps its strings.
       LogRecords records(1);
-      handle.get().convert(records[0]);
-      if (consumed != payload.size()) {
-        return refuse(detail, "a checkpoint chunk has trailing bytes");
+      if (!parse_chunk(payload, records[0].writes)) {
+        return refuse(detail, "a checkpoint chunk does not parse");
       }
       apply(records);
     }
   } catch (const std::exception &e) {
     return refuse(
-        detail, std::string("a checkpoint chunk does not unpack: ") + e.what());
-  } catch (...) {
-    return refuse(detail, "a checkpoint chunk does not unpack");
+        detail, std::string("a checkpoint chunk cannot be held: ") + e.what());
   }
   return true;
 }

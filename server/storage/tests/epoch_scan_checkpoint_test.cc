@@ -674,14 +674,102 @@ TEST_F(EpochScanCheckpointTest, ARowLockedDuringTheScanIsRetried) {
   releaser.get();
 
   const auto records = CheckpointRecords();
-  // Either version is a correct answer for a scan that runs alongside a
-  // writer. A mixture of the two is not.
   for (const char *key : {"alice", "bob"}) {
     const auto value = RowInCheckpoint(records, key);
-    ASSERT_TRUE(value.has_value()) << key;
-    EXPECT_TRUE(*value == std::string(64, 'a') ||
-                *value == std::string(64, 'b'))
-        << key << " holds " << *value;
+    EXPECT_FALSE(value.has_value()) << key << " holds " << *value;
+  }
+}
+
+TEST_F(EpochScanCheckpointTest, VersionsAboveTheStartEpochAreLeftToTheLog) {
+  constexpr const char *kUnique = "uniq";
+  Pipe scan_arrived;
+  Pipe scan_release;
+  {
+    auto config = MakeConfig();
+    helios::storage::Database db(config);
+    TestHelper::CreateTable(db, kTable);
+    ASSERT_TRUE(db.CreateSecondaryIndex(
+        kTable, kIndex, helios::storage::IndexConstraint::kNone));
+    ASSERT_TRUE(db.CreateSecondaryIndex(
+        kTable, kUnique, helios::storage::IndexConstraint::kUnique));
+    std::string reason;
+    for (const char *key : {"alice", "bob", "carol"}) {
+      ASSERT_TRUE(TestHelper::CommitRows(
+          db, {}, {{kTable, key, TestHelper::Row("one")}},
+          {{kTable, kIndex, "s", key}, {kTable, kUnique, key, key}}, {},
+          reason))
+          << reason;
+    }
+
+    points_.arm("HELIOS_DEBUG_SYNC_CHECKPOINT_BEFORE_ROW_COPY",
+                "arrive_and_wait:" + std::to_string(scan_arrived.write_fd()) +
+                    ":" + std::to_string(scan_release.read_fd()));
+    auto scan =
+        std::async(std::launch::async, [&db] { return db.WriteCheckpoint(); });
+    ReleaseOnExit release_scan_on_exit{scan_release.write_fd()};
+    CloseWriteOnExit close_scan_arrived_early{scan_arrived};
+    char announcement = 0;
+    ASSERT_TRUE(wait_readable(scan_arrived.read_fd(), kTestTimeout));
+    ASSERT_EQ(::read(scan_arrived.read_fd(), &announcement, 1), 1);
+
+    ASSERT_TRUE(CommitWrite(db, "alice", "two"));
+    ASSERT_TRUE(TestHelper::CommitRows(
+        db, {}, {{kTable, "carol", "", helios::storage::RowOp::kDelete}},
+        {{kTable, kIndex, "s", "carol", true},
+         {kTable, kUnique, "carol", "carol", true}},
+        {}, reason))
+        << reason;
+    ASSERT_TRUE(CommitIndexedWrite(db, "dave", "two", "s"));
+    ASSERT_TRUE(TestHelper::CommitRows(
+        db, {}, {}, {{kTable, kUnique, "bob", "nobody", true}}, {}, reason))
+        << reason;
+
+    auto releaser = std::async(std::launch::async, [&] {
+      for (;;) {
+        if (::write(scan_release.write_fd(), "r", 1) != 1) return;
+        char arrived = 0;
+        if (::read(scan_arrived.read_fd(), &arrived, 1) != 1) return;
+      }
+    });
+    CloseWriteOnExit close_scan_arrived_on_exit{scan_arrived};
+    ASSERT_EQ(scan.wait_for(kTestTimeout), std::future_status::ready);
+    ASSERT_TRUE(scan.get());
+    scan_arrived.close_write();
+    ASSERT_EQ(releaser.wait_for(kTestTimeout), std::future_status::ready);
+  }
+
+  const auto records = CheckpointRecords();
+  EXPECT_FALSE(RowInCheckpoint(records, "alice").has_value());
+  EXPECT_EQ(RowInCheckpoint(records, "bob"), "one");
+  EXPECT_FALSE(RowInCheckpoint(records, "carol").has_value());
+  EXPECT_FALSE(RowInCheckpoint(records, "dave").has_value());
+  auto primary_keys = IndexEntryInCheckpoint(records, "s");
+  std::sort(primary_keys.begin(), primary_keys.end());
+  EXPECT_EQ(primary_keys, (std::vector<std::string>{"alice", "bob"}));
+
+  const std::vector<std::string> rows{"alice=two", "bob=one", "carol="};
+  const std::vector<std::string> index{"s/alice=two", "s/bob=one",
+                                       "s/dave=two"};
+  const std::vector<std::string> unique{"alice/alice=two", "bob/bob=one"};
+  for (bool with_checkpoint : {true, false}) {
+    if (!with_checkpoint) {
+      std::error_code ec;
+      ASSERT_TRUE(std::filesystem::remove(checkpoint_path(), ec))
+          << ec.message();
+    }
+    auto config = MakeConfig();
+    helios::storage::Database db(config);
+    EXPECT_EQ(ReadAliceBobCarol(db), rows) << with_checkpoint;
+    EXPECT_EQ(Read(db, "dave").value, "two") << with_checkpoint;
+    EXPECT_EQ(ReadIndex(db), index) << with_checkpoint;
+    auto result = db.ScanIndex(kTable, kUnique, "", "\xff", 0, false);
+    db.ReleaseThreadEpoch();
+    std::vector<std::string> hits;
+    for (const auto &row : result.rows) {
+      hits.emplace_back(row.secondary_key + "/" + row.primary_key + "=" +
+                        TestHelper::RowPayload(row.value));
+    }
+    EXPECT_EQ(hits, unique) << with_checkpoint;
   }
 }
 
@@ -710,8 +798,9 @@ bool CommitTraffic(helios::storage::Database &db, const char *table,
 // While the worker captures, the logger prepares a segment only on a miss, and
 // the worker's walk over a secondary index keeps the pool served too.
 TEST_F(EpochScanCheckpointTest, TheSecondaryWalkServesTheSegmentPool) {
-  // Twice the capture's pool-check interval, so the secondary walk passes it.
-  constexpr uint64_t kRows = 2 * 4096;
+  // Longer than two of the walk's pauses, so the secondary walk pauses too, and
+  // not a multiple of one, so the primary walk does not pause at its last row.
+  constexpr uint64_t kRows = 2 * 4096 + 1024;
   constexpr const char *kTraffic = "traffic";
   const std::string value(32 * 1024, 't');
 
@@ -825,6 +914,47 @@ TEST_F(EpochScanCheckpointTest, TheSecondaryWalkServesTheSegmentPool) {
   ASSERT_TRUE(
       WaitUntil([&] { return row_copies.load() == kRows + 1; }, kTestTimeout));
   EXPECT_GT(preparations.load(), prepared_by_logger);
+}
+
+TEST_F(EpochScanCheckpointTest, KeysInsertedAboveTheWalkDoNotExtendIt) {
+  constexpr int kRows = 64;
+  Pipe scan_arrived;
+  Pipe scan_release;
+  auto config = MakeConfig();
+  helios::storage::Database db(config);
+  TestHelper::CreateTable(db, kTable);
+  for (int i = 0; i < kRows; ++i) {
+    ASSERT_TRUE(CommitWrite(db, "k" + std::to_string(100 + i), "one"));
+  }
+
+  // The inserts are capped, so an unbounded walk ends too.
+  std::atomic<int> copies{0};
+  auto releaser = std::async(std::launch::async, [&] {
+    char arrived = 0;
+    while (::read(scan_arrived.read_fd(), &arrived, 1) == 1) {
+      const int copy = ++copies;
+      if (copy <= 4 * kRows &&
+          !CommitWrite(db, "z" + std::to_string(1000 + copy), "two")) {
+        return false;
+      }
+      if (::write(scan_release.write_fd(), "r", 1) != 1) return false;
+    }
+    return true;
+  });
+  CloseWriteOnExit close_scan_arrived{scan_arrived};
+  points_.arm("HELIOS_DEBUG_SYNC_CHECKPOINT_BEFORE_ROW_COPY",
+              "arrive_and_wait:" + std::to_string(scan_arrived.write_fd()) +
+                  ":" + std::to_string(scan_release.read_fd()));
+
+  auto scan =
+      std::async(std::launch::async, [&db] { return db.WriteCheckpoint(); });
+  ReleaseOnExit release_scan_on_exit{scan_release.write_fd()};
+  ASSERT_EQ(scan.wait_for(kTestTimeout), std::future_status::ready);
+  EXPECT_TRUE(scan.get());
+  EXPECT_EQ(copies.load(), kRows);
+  scan_arrived.close_write();
+  ASSERT_EQ(releaser.wait_for(kTestTimeout), std::future_status::ready);
+  EXPECT_TRUE(releaser.get());
 }
 
 TEST_F(EpochScanCheckpointTest, ALeftoverWorkingFileIsNotRead) {

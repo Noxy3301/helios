@@ -14,6 +14,7 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <vector>
 
 #include "helios/config.h"
 
@@ -33,6 +34,9 @@ class Framework;
 namespace index {
 struct SecondaryIndex;
 }  // namespace index
+namespace pax {
+struct IndexDefinition;
+}  // namespace pax
 
 namespace wal {
 
@@ -43,9 +47,10 @@ class Logger;
  * running.
  *
  * The scan starts after a barrier, so every commit at or below the start epoch
- * is already in memory; rows committed during the scan may be captured too, and
- * recovery resolves that mixture by applying the checkpoint under the log's own
- * newest-transaction-id-wins rule and replaying everything above the start
+ * is already in memory, and walks each tree up to the largest key it holds
+ * when its walk begins. Versions above the start epoch are left to the log,
+ * except UNIQUE entries; recovery applies the checkpoint under the log's
+ * newest-transaction-id-wins rule and replays everything above the start
  * epoch. Each row's copy is torn-free under the read path's version protocol,
  * and the checkpoint is published only once the log covers every epoch the scan
  * could have observed. A published checkpoint names where the redo starts, and
@@ -75,6 +80,8 @@ class EpochScanCheckpoint {
     uint64_t secondary_entries{0};
     uint64_t checkpoint_bytes{0};
     uint64_t version_retries{0};
+    // Index records visited by the walks.
+    uint64_t walked{0};
     int64_t barrier_ms{0};
     int64_t scan_ms{0};
     int64_t write_ms{0};
@@ -112,7 +119,8 @@ class EpochScanCheckpoint {
   void Start();
 
   /**
-   * @brief Stops the worker, waiting for a capture in progress to finish.
+   * @brief Stops the worker, waiting for a capture in progress to end; that
+   * capture is abandoned at its next stop check.
    */
   void Stop();
 
@@ -161,34 +169,36 @@ class EpochScanCheckpoint {
   static constexpr uint32_t kMagic = 0x504b4348;  // "HCKP"
   static constexpr uint16_t kFlags = 0;
   static constexpr size_t kHeaderSize = 66;
-  // The writes a chunk gathers before it is written, by estimated size, which
-  // bounds what a capture and a recovery hold in memory.
+  // The encoded bytes at which a chunk is flushed.
   static constexpr size_t kChunkBytes = 32 * 1024 * 1024;
 
  private:
-  /**
-   * @brief What one attempt at one row produced.
-   *
-   * @details kTaken: a stable version was copied.
-   * kSkipped: the absent flag was set.
-   * kUnstable: no stable version was obtained within the retry limit.
-   */
-  enum class CaptureResult { kTaken, kSkipped, kUnstable };
-
   struct ChunkWriter;
+  struct IndexRef;
 
-  static CaptureResult CapturePrimaryRow(uint32_t table_id,
-                                         std::string_view key,
-                                         const RowRecord &item,
-                                         LogRecord::Write &out,
-                                         uint64_t &retries);
-  static CaptureResult CaptureSecondaryEntry(uint32_t table_id,
-                                             const index::SecondaryIndex &index,
-                                             std::string_view key,
-                                             const IndexRecord &item,
-                                             LogRecord::Write &out,
-                                             uint64_t &retries);
+  static IndexRef find_index(Table &table,
+                             const pax::IndexDefinition *secondary);
+
+  static bool CapturePrimaryRow(std::string_view key, const RowRecord &item,
+                                ChunkWriter &writer, Stats &stats);
+  static bool CaptureSecondaryEntry(const index::SecondaryIndex &index,
+                                    std::string_view key,
+                                    const IndexRecord &item,
+                                    ChunkWriter &writer, Stats &stats);
+  static bool Capture(const IndexRef &index, std::string_view key,
+                      const IndexRecord &item, ChunkWriter &writer,
+                      Stats &stats);
+
   bool CaptureTable(Table &table, ChunkWriter &writer, Stats &stats);
+  bool CaptureIndex(Table &table, const pax::IndexDefinition *secondary,
+                    ChunkWriter &writer, Stats &stats);
+  bool WalkIndex(Table &table, const pax::IndexDefinition *secondary,
+                 ChunkWriter &writer, Stats &stats,
+                 std::vector<std::string> &unsettled);
+  bool RetryKeys(Table &table, const pax::IndexDefinition *secondary,
+                 ChunkWriter &writer, Stats &stats,
+                 std::vector<std::string> &unsettled);
+  bool stopping();
   bool Publish(const ChunkWriter &writer, Stats &stats);
   void Loop();
 

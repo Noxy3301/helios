@@ -2,8 +2,7 @@
 
 /**
  * @file server/storage/src/wal/log_record.h
- * The epoch-tagged group of writes persisted on the log and inside a
- * checkpoint.
+ * The epoch-tagged group of writes persisted on the log.
  */
 
 #ifndef HELIOS_STORAGE_SRC_WAL_LOG_RECORD_H
@@ -31,8 +30,7 @@ enum class SecondaryIndexOp : uint8_t {
  * @brief An epoch-tagged group of writes, as it is persisted.
  *
  * @details The logger emits one per committed transaction whose write set is
- * non-empty, tagged with its commit epoch; the checkpoint writer packs one
- * record per chunk, tagged with its start epoch.
+ * non-empty, tagged with its commit epoch.
  *
  * @note Lives at namespace scope rather than inside Logger so that
  * persistence code can name it without depending on the logger interface.
