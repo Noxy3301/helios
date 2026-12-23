@@ -206,6 +206,22 @@ std::optional<std::string> scan_end(index::MasstreeIndex &tree) {
   return end;
 }
 
+// Scans `tree` from `from` to below `end` until `visit` returns true, and
+// moves `from` just above the key it stopped at. Returns whether it stopped.
+bool scan_from(
+    index::MasstreeIndex &tree, std::string &from, const std::string &end,
+    const std::function<bool(std::string_view, IndexRecord &)> &visit) {
+  bool stopped = false;
+  tree.Scan(from, end, [&](std::string_view key, IndexRecord &item) {
+    if (!visit(key, item)) return false;
+    from.assign(key.data(), key.size());
+    from.push_back('\0');
+    stopped = true;
+    return true;
+  });
+  return stopped;
+}
+
 }  // namespace
 
 /**
@@ -223,13 +239,13 @@ struct EpochScanCheckpoint::ChunkWriter {
   bool failed{false};
   int error{0};
 
-  // Returns false when the chunk this write completed could not be written.
+  // Returns true once the chunk is full, which the caller then flushes.
   bool add(LogRecord::Write &&write) {
     estimate +=
         sizeof(LogRecord::Write) + write.key.size() + write.buffer.size();
     for (const auto &pk : write.primary_keys) estimate += pk.size();
     record.writes.emplace_back(std::move(write));
-    return estimate < kChunkBytes || flush();
+    return estimate >= kChunkBytes;
   }
 
   bool flush() {
@@ -467,10 +483,6 @@ bool EpochScanCheckpoint::RunOnce(Stats *out_stats) {
     if (!CaptureTable(table, writer, stats)) abandoned = true;
   });
 
-  // Drop the epoch pin the walk held; record the scan time and the end
-  // epoch. Ending the reclamation critical section the pass held open from
-  // its first walk is what lets a row retired during it be freed: no index
-  // reclaims anything while a thread is inside a Masstree RCU enrolment.
   index::release_thread_epoch();
 
   if (!abandoned && !writer.flush()) abandoned = true;
@@ -536,56 +548,70 @@ bool EpochScanCheckpoint::CaptureTable(Table &table, ChunkWriter &writer,
   // Every key above a walk's end was inserted after the barrier, above the
   // start epoch.
   const std::optional<std::string> rows_end = scan_end(table.GetPrimaryIndex());
-  if (rows_end) {
-    table.GetPrimaryIndex().Scan(
-        {}, *rows_end, [&](std::string_view key, IndexRecord &item) {
-          if (serve_pool(walked)) return stopped = true;
-          LogRecord::Write write;
-          switch (CapturePrimaryRow(
-              table_id, key, static_cast<RowRecord &>(item), stats.start_epoch,
-              write, stats.version_retries)) {
-            case CaptureResult::kTaken:
-              ++stats.primary_rows;
-              if (!writer.add(std::move(write))) return true;
-              break;
-            case CaptureResult::kSkipped:
-              break;
-            case CaptureResult::kUnstable:
-              unstable_rows.emplace_back(key.data(), key.size());
-              break;
-          }
-          return false;
-        });
+  for (std::string from; rows_end;) {
+    const bool full =
+        scan_from(table.GetPrimaryIndex(), from, *rows_end,
+                  [&](std::string_view key, IndexRecord &item) {
+                    if (serve_pool(walked)) return stopped = true;
+                    LogRecord::Write write;
+                    switch (CapturePrimaryRow(
+                        table_id, key, static_cast<RowRecord &>(item),
+                        stats.start_epoch, write, stats.version_retries)) {
+                      case CaptureResult::kTaken:
+                        ++stats.primary_rows;
+                        return writer.add(std::move(write));
+                      case CaptureResult::kSkipped:
+                        break;
+                      case CaptureResult::kUnstable:
+                        unstable_rows.emplace_back(key.data(), key.size());
+                        break;
+                    }
+                    return false;
+                  });
+    if (stopped) return false;
+    if (!full) break;
+    // Resume above the last copied key after writing the chunk.
+    index::release_thread_epoch();
+    if (!writer.flush()) return false;
   }
-  if (stopped) return false;
 
-  // Capture every secondary posting list the same way.
-  table.ForEachSecondaryIndex(
-      [&](const std::string &index_name, index::SecondaryIndex &index) {
-        if (writer.failed || stopped) return;
-        const std::optional<std::string> end = scan_end(index.tree);
-        if (!end) return;
-        index.tree.Scan({}, *end, [&](std::string_view key, IndexRecord &item) {
-          if (serve_pool(walked)) return stopped = true;
-          LogRecord::Write write;
-          switch (CaptureSecondaryEntry(table_id, index, key, item,
-                                        stats.start_epoch, write,
-                                        stats.version_retries)) {
-            case CaptureResult::kTaken:
-              ++stats.secondary_entries;
-              if (!writer.add(std::move(write))) return true;
-              break;
-            case CaptureResult::kSkipped:
-              break;
-            case CaptureResult::kUnstable:
-              unstable_entries.emplace_back(
-                  index_name, std::string(key.data(), key.size()));
-              break;
-          }
-          return false;
-        });
-      });
-  if (writer.failed || stopped) return false;
+  // Capture every secondary index the same way, looking the index up again
+  // after each release, since DROP INDEX may free it meanwhile.
+  index::enter_thread_epoch();
+  for (const auto &definition : table.IndexDefinitions()) {
+    const std::string &index_name = definition.name;
+    std::optional<std::string> end;
+    for (std::string from;;) {
+      index::SecondaryIndex *index = table.GetSecondaryIndex(index_name);
+      if (index == nullptr || index->id != definition.id) break;
+      if (from.empty()) end = scan_end(index->tree);
+      if (!end) break;
+      const bool full = scan_from(
+          index->tree, from, *end,
+          [&](std::string_view key, IndexRecord &item) {
+            if (serve_pool(walked)) return stopped = true;
+            LogRecord::Write write;
+            switch (CaptureSecondaryEntry(table_id, *index, key, item,
+                                          stats.start_epoch, write,
+                                          stats.version_retries)) {
+              case CaptureResult::kTaken:
+                ++stats.secondary_entries;
+                return writer.add(std::move(write));
+              case CaptureResult::kSkipped:
+                break;
+              case CaptureResult::kUnstable:
+                unstable_entries.emplace_back(
+                    index_name, std::string(key.data(), key.size()));
+                break;
+            }
+            return false;
+          });
+      if (stopped) return false;
+      if (!full) break;
+      index::release_thread_epoch();
+      if (!writer.flush()) return false;
+    }
+  }
 
   // Retry pass: resolve the deferred keys again and copy what has settled.
   // Rows held by a writer for the whole spin are resolved again by key: the
@@ -607,7 +633,10 @@ bool EpochScanCheckpoint::CaptureTable(Table &table, ChunkWriter &writer,
                                 stats.version_retries)) {
         case CaptureResult::kTaken:
           ++stats.primary_rows;
-          if (!writer.add(std::move(write))) return false;
+          if (writer.add(std::move(write))) {
+            index::release_thread_epoch();
+            if (!writer.flush()) return false;
+          }
           break;
         case CaptureResult::kSkipped:
           break;
@@ -630,7 +659,10 @@ bool EpochScanCheckpoint::CaptureTable(Table &table, ChunkWriter &writer,
                                     stats.version_retries)) {
         case CaptureResult::kTaken:
           ++stats.secondary_entries;
-          if (!writer.add(std::move(write))) return false;
+          if (writer.add(std::move(write))) {
+            index::release_thread_epoch();
+            if (!writer.flush()) return false;
+          }
           break;
         case CaptureResult::kSkipped:
           break;
