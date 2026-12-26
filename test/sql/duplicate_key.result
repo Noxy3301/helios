@@ -1,0 +1,189 @@
+CREATE TABLE t (id INT PRIMARY KEY, u INT NOT NULL, v INT, UNIQUE KEY u (u));
+INSERT INTO t VALUES (1, 10, 1), (2, 20, 2);
+SET GLOBAL helios_read_path = 'row';
+INSERT INTO t VALUES (1, 30, 0);
+ERROR 23000: Duplicate entry '1' for key 't.PRIMARY'
+INSERT INTO t VALUES (3, 10, 0);
+ERROR 23000: Duplicate entry '10' for key 't.u'
+INSERT INTO t VALUES (3, 30, 0), (3, 31, 0);
+ERROR 23000: Duplicate entry '3' for key 't.PRIMARY'
+INSERT INTO t VALUES (3, 30, 0), (4, 30, 0);
+ERROR 23000: Duplicate entry '30' for key 't.u'
+UPDATE t SET u = 10 WHERE id = 2;
+ERROR 23000: Duplicate entry '10' for key 't.u'
+INSERT IGNORE INTO t VALUES (1, 30, 0), (3, 10, 0);
+Warnings:
+Warning	1062	Duplicate entry '1' for key 't.PRIMARY'
+Warning	1062	Duplicate entry '10' for key 't.u'
+UPDATE IGNORE t SET u = 10 WHERE id = 2;
+Warnings:
+Warning	1062	Duplicate entry '10' for key 't.u'
+SELECT * FROM t ORDER BY id;
+id	u	v
+1	10	1
+2	20	2
+SET GLOBAL helios_read_path = 'plan';
+INSERT INTO t VALUES (1, 30, 0);
+ERROR 23000: Duplicate entry '1' for key 't.PRIMARY'
+INSERT INTO t VALUES (3, 10, 0);
+ERROR 23000: Duplicate entry '10' for key 't.u'
+INSERT INTO t VALUES (3, 30, 0), (3, 31, 0);
+ERROR 23000: Duplicate entry '3' for key 't.PRIMARY'
+INSERT INTO t VALUES (3, 30, 0), (4, 30, 0);
+ERROR 23000: Duplicate entry '30' for key 't.u'
+UPDATE t SET u = 10 WHERE id = 2;
+ERROR 23000: Duplicate entry '10' for key 't.u'
+INSERT IGNORE INTO t VALUES (1, 30, 0), (3, 10, 0);
+Warnings:
+Warning	1062	Duplicate entry '1' for key 't.PRIMARY'
+Warning	1062	Duplicate entry '10' for key 't.u'
+UPDATE IGNORE t SET u = 10 WHERE id = 2;
+Warnings:
+Warning	1062	Duplicate entry '10' for key 't.u'
+SELECT * FROM t ORDER BY id;
+id	u	v
+1	10	1
+2	20	2
+BEGIN;
+INSERT INTO t VALUES (3, 10, 3);
+ERROR 23000: Duplicate entry '10' for key 't.u'
+COMMIT;
+BEGIN;
+UPDATE t SET u = 10 WHERE id = 2;
+ERROR 23000: Duplicate entry '10' for key 't.u'
+COMMIT;
+BEGIN;
+INSERT INTO t VALUES (5, 50, 5);
+INSERT INTO t VALUES (6, 50, 6);
+ERROR 23000: Duplicate entry '50' for key 't.u'
+ROLLBACK;
+SELECT * FROM t ORDER BY id;
+id	u	v
+1	10	1
+2	20	2
+REPLACE INTO t VALUES (1, 11, 3);
+INSERT INTO t VALUES (2, 99, 9) ON DUPLICATE KEY UPDATE u = 21, v = 4;
+INSERT INTO t VALUES (3, 30, 5) ON DUPLICATE KEY UPDATE v = 9;
+SELECT * FROM t ORDER BY id;
+id	u	v
+1	11	3
+2	21	4
+3	30	5
+SELECT id FROM t FORCE INDEX (u) WHERE u = 10;
+id
+SELECT id FROM t FORCE INDEX (u) WHERE u = 20;
+id
+SELECT id FROM t FORCE INDEX (u) WHERE u IN (11, 21) ORDER BY id;
+id
+1
+2
+BEGIN;
+DELETE FROM t WHERE id = 1;
+INSERT INTO t VALUES (1, 11, 6);
+INSERT INTO t VALUES (4, 40, 7);
+DELETE FROM t WHERE id = 4;
+INSERT INTO t VALUES (4, 41, 8);
+COMMIT;
+DELETE FROM t WHERE id = 4;
+INSERT INTO t VALUES (5, 41, 8);
+SELECT * FROM t ORDER BY id;
+id	u	v
+1	11	6
+2	21	4
+3	30	5
+5	41	8
+SET cte_max_recursion_depth = 2000;
+CREATE TABLE big (id INT PRIMARY KEY, u INT NOT NULL, UNIQUE KEY u (u));
+INSERT INTO big VALUES (5, -5);
+INSERT INTO big WITH RECURSIVE r AS (SELECT 1 AS n UNION ALL SELECT n + 1 FROM r WHERE n < 1100) SELECT n, n FROM r;
+ERROR 23000: Duplicate entry 'N' for key 'big.PRIMARY'
+UPDATE big SET id = 1030;
+INSERT INTO big WITH RECURSIVE r AS (SELECT 1 AS n UNION ALL SELECT n + 1 FROM r WHERE n < 1100) SELECT n, n FROM r;
+ERROR 23000: Duplicate entry 'N' for key 'big.PRIMARY'
+SELECT * FROM big;
+id	u
+1030	-5
+DELETE FROM big;
+INSERT INTO big WITH RECURSIVE r AS (SELECT 1 AS n UNION ALL SELECT n + 1 FROM r WHERE n < 1100) SELECT n, n FROM r;
+SELECT COUNT(*), SUM(id) FROM big FORCE INDEX (u) WHERE u > 0;
+COUNT(*)	SUM(id)
+1100	605550
+CREATE FUNCTION f(id INT, u INT) RETURNS INT DETERMINISTIC
+BEGIN INSERT INTO t VALUES (id, u, 0); RETURN 1; END|
+SELECT f(1, 100);
+ERROR 23000: Duplicate entry '1' for key 't.PRIMARY'
+SELECT f(100, 11);
+ERROR 23000: Duplicate entry '11' for key 't.u'
+BEGIN;
+INSERT INTO t VALUES (7, 70, 1);
+BEGIN;
+INSERT INTO t VALUES (7, 71, 2);
+COMMIT;
+COMMIT;
+ERROR HY000: Got error 149 - 'Lock deadlock; Retry transaction' during COMMIT
+SELECT * FROM t WHERE id = 7;
+id	u	v
+7	70	1
+BEGIN;
+SELECT v FROM t WHERE id = 2;
+v
+4
+BEGIN;
+UPDATE t SET v = 5 WHERE id = 2;
+INSERT INTO t VALUES (8, 80, 1);
+COMMIT;
+INSERT INTO t VALUES (8, 81, 2);
+ERROR 40001: Deadlock found when trying to get lock; try restarting transaction
+ROLLBACK;
+SELECT * FROM t WHERE id = 8;
+id	u	v
+8	80	1
+SET unique_checks = 0;
+INSERT INTO t VALUES (9, 90, 0), (10, 90, 0);
+ERROR 23000: Duplicate entry '90' for key 't.u'
+BEGIN;
+INSERT INTO t VALUES (9, 80, 0);
+COMMIT;
+ERROR HY000: Got error 121 - 'Duplicate key on write or update' during COMMIT
+BEGIN;
+INSERT INTO t VALUES (8, 90, 0);
+COMMIT;
+ERROR HY000: Got error 121 - 'Duplicate key on write or update' during COMMIT
+BEGIN;
+UPDATE t SET u = 80 WHERE id = 2;
+COMMIT;
+ERROR HY000: Got error 121 - 'Duplicate key on write or update' during COMMIT
+SELECT * FROM t ORDER BY id;
+id	u	v
+1	11	6
+2	21	5
+3	30	5
+5	41	8
+7	70	1
+8	80	1
+BEGIN;
+INSERT INTO t VALUES (9, 91, 0);
+UPDATE t SET u = 92 WHERE id = 9;
+COMMIT;
+SELECT id FROM t FORCE INDEX (u) WHERE u = 91;
+id
+SELECT id FROM t FORCE INDEX (u) WHERE u = 92;
+id
+9
+BEGIN;
+INSERT INTO t VALUES (10, 100, 1);
+SET unique_checks = 0;
+BEGIN;
+INSERT INTO t VALUES (11, 100, 2);
+COMMIT;
+COMMIT;
+ERROR HY000: Got error 121 - 'Duplicate key on write or update' during COMMIT
+SELECT id FROM t FORCE INDEX (u) WHERE u = 100;
+id
+10
+DELETE FROM big;
+INSERT INTO big WITH RECURSIVE r AS (SELECT 1 AS n UNION ALL SELECT n + 1 FROM r WHERE n < 1100) SELECT n, IF(n = 1030, 5, n) FROM r;
+ERROR 23000: Duplicate entry 'N' for key 'big.u'
+SELECT COUNT(*) FROM big;
+COUNT(*)
+0
