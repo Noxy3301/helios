@@ -10,6 +10,7 @@
 #include <fcntl.h>
 #include <limits.h>
 #include <sys/file.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -168,6 +169,16 @@ struct ScopedFd {
   int fd;
 };
 
+// Unmaps a mapping on every path out of a scope.
+struct ScopedMapping {
+  ScopedMapping(void *address, size_t length) : map(address), size(length) {}
+  ~ScopedMapping() { ::munmap(map, size); }
+  ScopedMapping(const ScopedMapping &) = delete;
+  ScopedMapping &operator=(const ScopedMapping &) = delete;
+  void *map;
+  size_t size;
+};
+
 // The segment number a directory entry with this suffix names, or 0.
 uint64_t SegmentNumberOf(const std::string &name, const char *suffix) {
   uint64_t number = 0;
@@ -179,6 +190,123 @@ uint64_t SegmentNumberOf(const std::string &name, const char *suffix) {
   return number;
 }
 
+// A record as check_record found it. `invalid` says why it cannot be
+// trusted, and is null for a valid one; then `payload` points into the
+// mapped segment.
+struct Record {
+  const char *invalid{nullptr};
+  uint16_t type{0};
+  EpochNumber epoch{0};
+  const uint8_t *payload{nullptr};
+  uint32_t payload_size{0};
+};
+
+Record check_record(const uint8_t *segment, uint64_t segment_bytes,
+                    uint64_t segment_number, uint64_t offset) {
+  Record record;
+  if (segment_bytes - offset < Wal::kHeaderSize) {
+    record.invalid = "the segment ends inside a record header";
+    return record;
+  }
+  const uint8_t *header = segment + offset;
+  const uint32_t payload_size = GetLe32(header + kOffPayloadSize);
+  // The checks that need no payload come first: a stale header's length means
+  // nothing.
+  if (GetLe32(header) != Wal::kMagic) {
+    record.invalid = "record magic mismatch";
+  } else if (GetLe64(header + kOffSegment) != segment_number) {
+    record.invalid = "record of another segment";
+  } else if (GetLe64(header + kOffOffset) != offset) {
+    record.invalid = "record of another offset";
+  } else if (payload_size > Wal::kMaxPayloadSize ||
+             payload_size > segment_bytes - offset - Wal::kHeaderSize) {
+    record.invalid = "record payload past the segment";
+  }
+  if (record.invalid != nullptr) return record;
+
+  Crc32c crc;
+  crc.Update(header, kCrcCoverage);
+  crc.Update(header + Wal::kHeaderSize, payload_size);
+  if (crc.Finish() != GetLe32(header + kOffCrc)) {
+    record.invalid = "record checksum mismatch";
+    return record;
+  }
+  record.type = GetLe16(header + kOffType);
+  record.epoch = GetLe32(header + kOffEpoch);
+  record.payload = header + Wal::kHeaderSize;
+  record.payload_size = payload_size;
+  return record;
+}
+
+// Unpacks a frame's records. Returns why the frame is rejected, or an empty
+// string.
+std::string unpack_frame(const Record &frame, LogRecords &records) {
+  try {
+    size_t consumed = 0;
+    auto handle = msgpack::unpack(reinterpret_cast<const char *>(frame.payload),
+                                  frame.payload_size, consumed);
+    handle.get().convert(records);
+    if (consumed != frame.payload_size) {
+      return "frame payload has trailing bytes";
+    }
+  } catch (const msgpack::unpack_error &e) {
+    return std::string("frame payload does not unpack: ") + e.what();
+  } catch (const msgpack::type_error &) {
+    return "frame payload has the wrong type";
+  }
+  if (records.empty()) return "frame carries no record";
+  for (const LogRecord &record : records) {
+    if (record.epoch != frame.epoch) {
+      return "record epoch disagrees with its frame";
+    }
+  }
+  return {};
+}
+
+// Checks that the frame's epoch increases, then replays the frame, or only
+// counts it when the checkpoint covers it. Returns why the frame is rejected,
+// or an empty string.
+std::string scan_frame(const Record &frame, EpochNumber min_epoch,
+                       const Replay &replay, WalSegmentScan &scan) {
+  if (frame.epoch <= scan.last_epoch) return "frame epoch did not increase";
+  if (scan.first_epoch == 0) scan.first_epoch = frame.epoch;
+
+  if (frame.epoch <= min_epoch) {
+    ++scan.frames_skipped;
+    scan.bytes_skipped += Wal::kHeaderSize + frame.payload_size;
+  } else {
+    LogRecords records;
+    std::string invalid = unpack_frame(frame, records);
+    if (!invalid.empty()) return invalid;
+    if (replay) replay(records);
+    ++scan.frames_replayed;
+  }
+  scan.last_epoch = frame.epoch;
+  return {};
+}
+
+// Reads records from scan.stop_offset and moves it past each accepted one,
+// until the end record or the first record the log does not accept.
+void scan_records(const uint8_t *segment, uint64_t segment_bytes,
+                  EpochNumber min_epoch, const Replay &replay,
+                  WalSegmentScan &scan) {
+  for (;;) {
+    const Record record = check_record(segment, segment_bytes,
+                                       scan.segment_number, scan.stop_offset);
+    if (record.invalid != nullptr) {
+      scan.detail = record.invalid;
+    } else if (record.type == kEndRecord) {
+      scan.reached_end = true;
+    } else if (record.type == kFrame) {
+      scan.detail = scan_frame(record, min_epoch, replay, scan);
+    } else if (record.type != kPadding) {
+      scan.detail = "unexpected record type";
+    }
+    if (scan.reached_end || !scan.detail.empty()) return;
+    scan.stop_offset += Wal::kHeaderSize + record.payload_size;
+  }
+}
+
 }  // namespace
 
 WalIo WalIo::Posix() {
@@ -186,6 +314,7 @@ WalIo WalIo::Posix() {
   io.pwritev = ::pwritev;
   io.initialise_pwrite = ::pwrite;
   io.pread = ::pread;
+  io.mmap = ::mmap;
 
   // Armed from the environment, like a debug sync point, so an out-of-process
   // test can arrange an EIO. Unset means the bare syscall.
@@ -450,53 +579,6 @@ bool Wal::Fdatasync(int fd, int &error) {
   return true;
 }
 
-// Reads and checks the record at `offset`: its magic, the segment and offset it
-// names, its bounds, and its checksum. False means an I/O failure.
-bool Wal::ReadRecord(int fd, uint64_t segment_number, uint64_t offset,
-                     std::vector<uint8_t> &payload, Record &record,
-                     int &error) const {
-  if (segment_bytes_ - offset < kHeaderSize) {
-    record.invalid = "the segment ends inside a record header";
-    return true;
-  }
-  uint8_t header[kHeaderSize];
-  if (!PreadAll(fd, header, kHeaderSize, static_cast<off_t>(offset), error)) {
-    return false;
-  }
-
-  const uint32_t payload_size = GetLe32(header + kOffPayloadSize);
-  // The checks that need no payload come first: a stale header's length means
-  // nothing, and must not cause a read.
-  if (GetLe32(header) != kMagic) {
-    record.invalid = "record magic mismatch";
-  } else if (GetLe64(header + kOffSegment) != segment_number) {
-    record.invalid = "record of another segment";
-  } else if (GetLe64(header + kOffOffset) != offset) {
-    record.invalid = "record of another offset";
-  } else if (payload_size > kMaxPayloadSize ||
-             payload_size > segment_bytes_ - offset - kHeaderSize) {
-    record.invalid = "record payload past the segment";
-  }
-  if (record.invalid != nullptr) return true;
-
-  payload.resize(payload_size);
-  if (payload_size != 0 &&
-      !PreadAll(fd, payload.data(), payload_size,
-                static_cast<off_t>(offset + kHeaderSize), error)) {
-    return false;
-  }
-  Crc32c crc;
-  crc.Update(header, kCrcCoverage);
-  crc.Update(payload.data(), payload.size());
-  if (crc.Finish() != GetLe32(header + kOffCrc)) {
-    record.invalid = "record checksum mismatch";
-    return true;
-  }
-  record.type = GetLe16(header + kOffType);
-  record.epoch = GetLe32(header + kOffEpoch);
-  return true;
-}
-
 bool Wal::WritePadding(int fd, uint64_t segment_number, uint64_t offset,
                        int &error) {
   const uint64_t end = PaddedEnd(offset);
@@ -615,16 +697,12 @@ WalScanResult Wal::FinishScan(WalScanResult &&result, bool fresh,
   return std::move(result);
 }
 
-WalScanResult Wal::Scan(EpochNumber min_epoch, const Replay &replay,
-                        WalPosition start) {
+WalScanResult Wal::List(std::vector<uint64_t> &segments,
+                        std::vector<std::string> &temporaries) {
   // Refuse a scan on an instance that already failed.
   if (state_ == State::kFailed) {
     return IoFailure("scan " + directory_ + " after a failure", EIO);
   }
-
-  // List what the directory holds.
-  std::vector<uint64_t> segments;
-  std::vector<std::string> temporaries;
   std::error_code ec;
   for (const auto &entry :
        std::filesystem::directory_iterator(directory_, ec)) {
@@ -636,134 +714,135 @@ WalScanResult Wal::Scan(EpochNumber min_epoch, const Replay &replay,
     }
   }
   if (ec) return IoFailure("list " + directory_, ec.value());
+  std::sort(segments.begin(), segments.end());
+  return WalScanResult();
+}
 
+WalScanResult Wal::list_segments(const WalPosition &start,
+                                 std::vector<uint64_t> &numbers) {
+  std::vector<std::string> temporaries;
+  WalScanResult listed = List(numbers, temporaries);
+  numbers.erase(
+      numbers.begin(),
+      std::lower_bound(numbers.begin(), numbers.end(), start.segment_number));
+  return listed;
+}
+
+WalSegmentScan Wal::scan_segment(uint64_t segment_number, uint64_t offset,
+                                 EpochNumber min_epoch,
+                                 const Replay &replay) const {
+  WalSegmentScan scan;
+  scan.segment_number = segment_number;
+  const std::string path = SegmentPath(segment_number);
+  const ScopedFd file(::open(path.c_str(), O_RDONLY | O_CLOEXEC));
+  struct stat file_stat {};
+  if (file.fd < 0 || ::fstat(file.fd, &file_stat) < 0) {
+    scan.error_number = errno;
+    scan.detail = (file.fd < 0 ? "open " : "fstat ") + path;
+    return scan;
+  }
+  if (static_cast<uint64_t>(file_stat.st_size) != segment_bytes_) {
+    scan.error_number = EINVAL;
+    scan.detail = "the size of " + path;
+    return scan;
+  }
+  if (offset > segment_bytes_) {
+    scan.error_number = EIO;
+    scan.detail = "an offset past the end of " + path;
+    return scan;
+  }
+  void *map =
+      io_.mmap(nullptr, segment_bytes_, PROT_READ, MAP_PRIVATE, file.fd, 0);
+  if (map == MAP_FAILED) {
+    scan.error_number = errno;
+    scan.detail = "mmap " + path;
+    return scan;
+  }
+  const ScopedMapping mapping(map, segment_bytes_);
+  ::madvise(map, segment_bytes_, MADV_SEQUENTIAL);
+  const auto *segment = static_cast<const uint8_t *>(map);
+
+  // A segment reaches the log only with a durable header.
+  const Record header =
+      check_record(segment, segment_bytes_, segment_number, 0);
+  if (header.invalid != nullptr || header.type != kHeaderRecord) {
+    scan.error_number = EIO;
+    scan.detail = "the header of " + path;
+    return scan;
+  }
+  scan.opened = true;
+  scan.stop_offset =
+      std::max<uint64_t>(offset, kHeaderSize + header.payload_size);
+  scan_records(segment, segment_bytes_, min_epoch, replay, scan);
+  return scan;
+}
+
+WalScanResult Wal::finish_scans(const WalPosition &start,
+                                const std::vector<WalSegmentScan> &scans) {
+  std::vector<uint64_t> segments;
+  std::vector<std::string> temporaries;
+  WalScanResult listed = List(segments, temporaries);
+  if (listed.status != WalScanResult::Status::kOk) return listed;
   const bool fresh =
       segments.empty() && start.segment_number == 1 && start.offset == 0;
 
+  // The first segment that did not reach its end record is the tail.
   WalScanResult result;
   WalPosition tail = start;
-  EpochNumber last_epoch = 0;
-  std::vector<uint8_t> payload;
   std::string stop_reason;
-
-  // Follow the chain of segments from the start through valid end records.
-  for (bool next_segment = !fresh; next_segment;) {
-    next_segment = false;
-    const std::string path = SegmentPath(tail.segment_number);
-    const ScopedFd file(::open(path.c_str(), O_RDONLY | O_CLOEXEC));
-    if (file.fd < 0) return IoFailure("open " + path, errno);
-    struct stat file_stat {};
-    if (::fstat(file.fd, &file_stat) < 0) {
-      return IoFailure("fstat " + path, errno);
+  bool ended = fresh;
+  uint64_t expected = start.segment_number;
+  for (const auto &scan : scans) {
+    const std::string path = SegmentPath(scan.segment_number);
+    if (ended) {
+      if (scan.frames_replayed != 0) {
+        return IoFailure("a frame past the end of the log in " + path, EIO);
+      }
+      continue;
     }
-    if (static_cast<uint64_t>(file_stat.st_size) != segment_bytes_) {
-      return IoFailure("the size of " + path, EINVAL);
+    if (scan.segment_number != expected) {
+      return IoFailure("open " + SegmentPath(expected), ENOENT);
     }
-
-    // A segment reaches the log only with a durable header.
-    int error = 0;
-    Record header;
-    if (!ReadRecord(file.fd, tail.segment_number, 0, payload, header, error)) {
-      return IoFailure("pread the header of " + path, error);
+    if (!scan.opened) return IoFailure(scan.detail, scan.error_number);
+    if (scan.first_epoch != 0 && scan.first_epoch <= result.last_epoch) {
+      return IoFailure("the first frame epoch of " + path, EIO);
     }
-    if (header.invalid != nullptr || header.type != kHeaderRecord) {
-      return IoFailure("the header of " + path, EIO);
+    if (scan.last_epoch != 0) result.last_epoch = scan.last_epoch;
+    result.frames_skipped += scan.frames_skipped;
+    result.bytes_skipped += scan.bytes_skipped;
+    if (!scan.reached_end) {
+      tail = {scan.segment_number, scan.stop_offset};
+      stop_reason = scan.detail;
+      ended = true;
+      continue;
     }
-    tail.offset = std::max<uint64_t>(tail.offset, kHeaderSize + payload.size());
-
-    // Read records until the first invalid one or the end record.
-    while (stop_reason.empty() && !next_segment) {
-      Record record;
-      if (!ReadRecord(file.fd, tail.segment_number, tail.offset, payload,
-                      record, error)) {
-        return IoFailure("pread " + path, error);
-      }
-      if (record.invalid != nullptr) {
-        stop_reason = record.invalid;
-        break;
-      }
-      const uint64_t record_size = kHeaderSize + payload.size();
-      if (record.type == kPadding) {
-        tail.offset += record_size;
-        continue;
-      }
-      if (record.type == kEndRecord) {
-        next_segment = true;
-        continue;
-      }
-      if (record.type != kFrame) {
-        stop_reason = "unexpected record type";
-        break;
-      }
-
-      if (record.epoch <= last_epoch) {
-        stop_reason = "frame epoch did not increase";
-        break;
-      }
-
-      // Already covered by the checkpoint; nothing here needs replaying.
-      if (record.epoch <= min_epoch) {
-        ++result.frames_skipped;
-        result.bytes_skipped += record_size;
-        last_epoch = record.epoch;
-        tail.offset += record_size;
-        continue;
-      }
-
-      // Unpack the records and require them to match the frame's epoch.
-      LogRecords unpacked;
-      try {
-        size_t consumed = 0;
-        auto handle =
-            msgpack::unpack(reinterpret_cast<const char *>(payload.data()),
-                            payload.size(), consumed);
-        handle.get().convert(unpacked);
-        if (consumed != payload.size()) {
-          stop_reason = "frame payload has trailing bytes";
-          break;
-        }
-      } catch (const msgpack::unpack_error &e) {
-        stop_reason = std::string("frame payload does not unpack: ") + e.what();
-        break;
-      } catch (const msgpack::type_error &) {
-        stop_reason = "frame payload has the wrong type";
-        break;
-      }
-      if (unpacked.empty()) {
-        stop_reason = "frame carries no record";
-        break;
-      }
-      const EpochNumber epoch = record.epoch;
-      const bool epoch_mismatch = std::any_of(
-          unpacked.begin(), unpacked.end(),
-          [epoch](const LogRecord &log) { return log.epoch != epoch; });
-      if (epoch_mismatch) {
-        stop_reason = "record epoch disagrees with its frame";
-        break;
-      }
-
-      if (replay) replay(unpacked);
-      last_epoch = epoch;
-      tail.offset += record_size;
-    }
-
-    if (next_segment) {
-      ++tail.segment_number;
-      tail.offset = 0;
-    }
+    ++expected;
   }
-
+  if (!ended) return IoFailure("open " + SegmentPath(expected), ENOENT);
   result.status = WalScanResult::Status::kOk;
-  result.last_epoch = last_epoch;
 
   // A later scan of a running log repairs nothing.
   if (state_ == State::kReady) return result;
 
   SPDLOG_INFO(
       "The log ends at segment {0} offset {1} ({2}); the last epoch is {3}",
-      tail.segment_number, tail.offset, stop_reason, last_epoch);
+      tail.segment_number, tail.offset, stop_reason, result.last_epoch);
   return FinishScan(std::move(result), fresh, start, tail, segments,
                     temporaries);
+}
+
+WalScanResult Wal::Scan(EpochNumber min_epoch, const Replay &replay,
+                        WalPosition start) {
+  std::vector<uint64_t> numbers;
+  WalScanResult listed = list_segments(start, numbers);
+  if (listed.status != WalScanResult::Status::kOk) return listed;
+  std::vector<WalSegmentScan> scans;
+  for (size_t i = 0; i < numbers.size(); ++i) {
+    scans.push_back(
+        scan_segment(numbers[i], i == 0 ? start.offset : 0, min_epoch, replay));
+    if (!scans.back().reached_end) break;
+  }
+  return finish_scans(start, scans);
 }
 
 // Builds a segment under its temporary name, then publishes the numbered name.

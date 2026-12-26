@@ -7,6 +7,7 @@
 #include <fcntl.h>
 #include <gtest/gtest.h>
 #include <limits.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/uio.h>
 #include <unistd.h>
@@ -527,20 +528,14 @@ TEST_F(WalFrameTest, AZeroHeaderBeforeNonzeroBytesEndsTheRecoveredPrefix) {
   AssertRangeIsZero(log_end, FileSize());
 }
 
-TEST_F(WalFrameTest, AReadFailureDoesNotRepairTheLog) {
+TEST_F(WalFrameTest, AMappingFailureDoesNotRepairTheLog) {
   AppendEpochs({1, 2});
-  const off_t payload_offset = RecordEnd(kFirstFrame) + Wal::kHeaderSize;
   const uint64_t log_end = EndOfLog();
   const off_t file_size = FileSize();
   auto io = helios::storage::wal::WalIo::Posix();
-  const auto real_pread = io.pread;
-  io.pread = [real_pread, payload_offset](int fd, void *data, size_t size,
-                                        off_t offset) -> ssize_t {
-    if (offset == payload_offset) {
-      errno = EIO;
-      return -1;
-    }
-    return real_pread(fd, data, size, offset);
+  io.mmap = [](void *, size_t, int, int, int, off_t) -> void * {
+    errno = EIO;
+    return MAP_FAILED;
   };
   {
     Wal wal(work_dir_, io, kSegment);

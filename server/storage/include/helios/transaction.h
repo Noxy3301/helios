@@ -276,7 +276,9 @@ class Transaction {
     };
     IndexConstraint constraint;
     uint32_t index_id;          ///< The catalog id the log names.
-    std::vector<Delta> deltas;  ///< Request order, logged as is.
+    /// Request order; Prepare drops a UNIQUE record's deltas that leave its
+    /// key unchanged, and the log holds the rest.
+    std::vector<Delta> deltas;
     /// Final primary key of a UNIQUE record, chosen under the lock.
     std::optional<std::string_view> primary_key;
     /// A non-unique record's tree key; empty for a UNIQUE one.

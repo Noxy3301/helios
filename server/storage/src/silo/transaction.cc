@@ -33,23 +33,21 @@ Tidword PublishedTid(Tidword commit_tid, const Record &item) {
 
 // Upper bounds on the msgpack bytes a record adds around its strings: the
 // record, epoch and write-list headers, and per write its array header, three
-// string headers, the TID, table id, index id, key list and op.
+// string headers, the TID, table id, index id and op.
 constexpr size_t kLogRecordFraming = 11;
-constexpr size_t kLogWriteFraming = 38;
+constexpr size_t kLogWriteFraming = 37;
 
-// Packs one write as LogRecord::Write's MSGPACK_DEFINE does. A commit logs no
-// primary-key list, which packs as an empty array.
+// Packs one write as LogRecord::Write's MSGPACK_DEFINE does.
 void pack_write(msgpack::packer<wal::PackedLogRecord> &pk, std::string_view key,
                 std::string_view buffer, Tidword tid, uint32_t table_id,
                 uint32_t index_id, wal::SecondaryIndexOp op,
                 std::string_view primary_key) {
-  pk.pack_array(8);
+  pk.pack_array(7);
   pk.pack(key);
   pk.pack(buffer);
   pk.pack(tid);
   pk.pack(table_id);
   pk.pack(index_id);
-  pk.pack_array(0);
   pk.pack(op);
   pk.pack(primary_key);
 }
@@ -414,20 +412,25 @@ bool Transaction::Prepare(IndexRecord &item, WriteEntry &entry,
   if (index.constraint != IndexConstraint::kUnique) return true;
   const auto &unique = static_cast<UniqueRecord &>(item);
   if (unique.IsLive()) index.primary_key = unique.primary_key();
+  // Keep only the deltas that change the key: the log holds no others.
+  size_t kept = 0;
   for (const auto &delta : index.deltas) {
+    const bool held = index.primary_key == delta.primary_key;
     if (delta.op == wal::SecondaryIndexOp::kDelete) {
-      if (index.primary_key == delta.primary_key) index.primary_key.reset();
-      continue;
+      if (!held) continue;
+      index.primary_key.reset();
+    } else {
+      if (held) continue;
+      if (index.primary_key) {
+        reason = std::string(kDuplicateSecondaryKeyAbortPrefix) +
+                 "exists_after_lock";
+        return false;
+      }
+      index.primary_key = delta.primary_key;
     }
-    // A UNIQUE key holds one primary key; adding that same key again is not
-    // a second one.
-    if (index.primary_key && *index.primary_key != delta.primary_key) {
-      reason =
-          std::string(kDuplicateSecondaryKeyAbortPrefix) + "exists_after_lock";
-      return false;
-    }
-    index.primary_key = delta.primary_key;
+    index.deltas[kept++] = delta;
   }
+  index.deltas.resize(kept);
   return true;
 }
 
@@ -651,7 +654,7 @@ void Transaction::AppendLog(msgpack::packer<wal::PackedLogRecord> &pk,
     return;
   }
 
-  // Preserve all changes in order, including repeated primary keys.
+  // Log the deltas Prepare kept, in order.
   const auto &index = std::get<IndexUpdate>(entry.update);
   for (const auto &delta : index.deltas) {
     pack_write(pk, entry.key, {}, published, table_id, index.index_id, delta.op,

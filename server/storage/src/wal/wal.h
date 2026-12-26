@@ -60,6 +60,34 @@ struct WalPosition {
   uint64_t offset{0};
 };
 
+/**
+ * @brief What Wal::scan_segment found in one segment on its own, before the
+ * segments are checked against each other.
+ *
+ * @details `opened` is false when the file is missing, has the wrong size,
+ * ends before the offset, cannot be mapped or has no valid header; `detail`
+ * and `error_number` then say why. Otherwise the scan stopped at
+ * `stop_offset`, either at the end record or at the first record it does not
+ * accept, and `detail` names that record's fault.
+ */
+struct WalSegmentScan {
+  uint64_t segment_number{0};
+  bool opened{false};
+  bool reached_end{false};
+  uint64_t stop_offset{0};
+  int error_number{0};
+  std::string detail;
+  // Epochs of the first and the last frame, skipped ones included; 0 when
+  // the segment has none.
+  EpochNumber first_epoch{0};
+  EpochNumber last_epoch{0};
+  // Frames at or below min_epoch, and their on-disk size.
+  size_t frames_skipped{0};
+  uint64_t bytes_skipped{0};
+  // Frames above min_epoch, handed to the replay if there is one.
+  size_t frames_replayed{0};
+};
+
 // Receives the records of one frame the scan replays.
 using Replay = std::function<void(const LogRecords &)>;
 
@@ -74,7 +102,8 @@ struct WalAppendResult {
  * @details `pwritev` and `fdatasync` carry a group; `initialise_pwrite`
  * carries the zeroes of a fresh segment or a repair and each segment's header,
  * kept separate so such a failure cannot consume an injection aimed at a
- * group; `pread` is what the scan and the repair-range check read through.
+ * group; `mmap` maps a segment the scan reads, and `pread` is what the
+ * repair-range check reads through.
  * @note Everything else (open, rename, flock, fstat, and the fsync that follows
  * a preparation or a repair) is always the real syscall.
  * @note HELIOS_WAL_FDATASYNC_FAIL_AFTER=<count> makes the fdatasync that
@@ -88,6 +117,7 @@ struct WalIo {
   std::function<int(int)> fdatasync;
   std::function<ssize_t(int, const void *, size_t, off_t)> initialise_pwrite;
   std::function<ssize_t(int, void *, size_t, off_t)> pread;
+  std::function<void *(void *, size_t, int, int, int, off_t)> mmap;
 
   static WalIo Posix();
 };
@@ -147,14 +177,8 @@ class Wal {
   Wal &operator=(const Wal &) = delete;
 
   /**
-   * @brief Reads the log from `start`, and on the first successful call makes
-   * it ready to append.
-   * @details That first call zeroes the discarded tail, syncs what the scan
-   * accepted, deletes temporary files and segments past the end of the log,
-   * syncs the directory and prepares a spare segment, so that a later crash
-   * cannot expose stale records under a segment number used again or lose what
-   * this scan reported. Segments below `start` become covered. Later calls only
-   * read.
+   * @brief Reads the log from `start` on the calling thread, one segment
+   * after the other, and finishes as finish_scans does.
    * @param[in] min_epoch Frames at or below this are checked and counted but
    * not replayed.
    * @param[in] replay Called once per frame in log order with its records,
@@ -163,11 +187,54 @@ class Wal {
    * @param[in] start Where the redo starts. A directory with no segment at all
    * starts a new log only from the default position.
    * @return See WalScanResult; `Ok` carries the last epoch.
-   * @note A scan run after this instance has already failed reports that
-   * failure again.
    */
   WalScanResult Scan(EpochNumber min_epoch = 0, const Replay &replay = {},
                      WalPosition start = {});
+
+  /**
+   * @brief Lists the numbers of the segment files at or above
+   * `start.segment_number`, in ascending order.
+   * @return kIoError when the directory cannot be listed, or when this
+   * instance has already failed.
+   */
+  WalScanResult list_segments(const WalPosition &start,
+                              std::vector<uint64_t> &numbers);
+
+  /**
+   * @brief Reads one segment by itself, from `offset` or from the record
+   * after its header, whichever is later.
+   * @details Checks each record as the log's format requires and stops at
+   * the end record or at the first record it does not accept. Frames above
+   * `min_epoch` are unpacked and handed to `replay` in log order; others are
+   * only checked. Shares no state with the append path or with other calls,
+   * so segments may be read on several threads at once.
+   */
+  WalSegmentScan scan_segment(uint64_t segment_number, uint64_t offset,
+                              EpochNumber min_epoch,
+                              const Replay &replay) const;
+
+  /**
+   * @brief Accepts the log `scans` describe, and on the first successful call
+   * makes it ready to append.
+   * @details The segments from `start` through the tail must be numbered
+   * without a gap, each must have opened, every one before the first that did
+   * not reach its end record must have reached it, and frame epochs must
+   * increase from one segment to the next. That first segment is the tail. A
+   * segment past it that replayed a frame fails the call, since its frames are
+   * not part of the log. The first successful call zeroes the discarded tail,
+   * syncs what the scans accepted, deletes temporary files and segments past
+   * the tail, syncs the directory and prepares a spare segment, so that a later
+   * crash cannot expose stale records under a segment number used again or lose
+   * what the scans reported. Segments below `start` become covered. Later calls
+   * only check.
+   * @param[in] scans Results of scan_segment, in segment-number order from
+   * `start`; the list may stop after the tail.
+   * @return See WalScanResult; `Ok` carries the last epoch.
+   * @note A call after this instance has already failed reports that failure
+   * again.
+   */
+  WalScanResult finish_scans(const WalPosition &start,
+                             const std::vector<WalSegmentScan> &scans);
 
   /**
    * @brief Appends one frame per bucket whose epoch is at or below `target`, in
@@ -256,26 +323,17 @@ class Wal {
     uint64_t append_offset{0};
   };
 
-  // A record as ReadRecord found it. `invalid` says why it cannot be trusted,
-  // and is null for a valid one.
-  struct Record {
-    const char *invalid{nullptr};
-    uint16_t type{0};
-    EpochNumber epoch{0};
-  };
-
   std::string SegmentPath(uint64_t segment_number) const;
   std::string TemporaryPath(uint64_t segment_number) const;
   uint64_t PaddedEnd(uint64_t end) const;
 
   WalScanResult IoFailure(const std::string &operation, int error);
+  WalScanResult List(std::vector<uint64_t> &segments,
+                     std::vector<std::string> &temporaries);
   WalScanResult FinishScan(WalScanResult &&result, bool fresh,
                            const WalPosition &start, const WalPosition &tail,
                            const std::vector<uint64_t> &segments,
                            const std::vector<std::string> &temporaries);
-  bool ReadRecord(int fd, uint64_t segment_number, uint64_t offset,
-                  std::vector<uint8_t> &payload, Record &record,
-                  int &error) const;
   bool FindLastNonZero(int fd, off_t from, off_t to, off_t &last_non_zero,
                        int &error) const;
   bool WriteAt(int fd, const uint8_t *data, size_t size, off_t offset,

@@ -46,6 +46,42 @@
 namespace helios::storage {
 namespace wal {
 
+namespace {
+
+/**
+ * @brief Runs the tasks 0 to `tasks` - 1, handed out in that order, on up to
+ * `threads` threads.
+ * @param[in] run Gets the task and the index of the thread running it. A task
+ * fails by returning why, or by throwing; otherwise it returns an empty string.
+ * @return The first failure, or an empty string. Threads take no new task once
+ * they see a failure.
+ */
+std::string run_tasks(size_t tasks, unsigned threads,
+                      const std::function<std::string(size_t, unsigned)> &run) {
+  std::atomic<size_t> next{0};
+  std::atomic<bool> failed{false};
+  std::string failure;
+  const auto work = [&](unsigned worker) {
+    for (size_t task = next++; task < tasks && !failed; task = next++) {
+      std::string error;
+      try {
+        error = run(task, worker);
+      } catch (const std::exception &e) {
+        error = std::string("a replay failed: ") + e.what();
+      }
+      if (!error.empty() && !failed.exchange(true)) failure = error;
+    }
+  };
+
+  std::vector<std::thread> workers;
+  const size_t count = std::min<size_t>(threads, tasks);
+  for (unsigned w = 0; w < count; ++w) workers.emplace_back(work, w);
+  for (auto &worker : workers) worker.join();
+  return failure;
+}
+
+}  // namespace
+
 Logger::Logger(const Config &config, WalIo io)
     : work_dir_(config.work_dir),
       wal_(config.work_dir, std::move(io), config.wal_segment_bytes,
@@ -62,46 +98,77 @@ void Logger::Enqueue(PackedLogRecord record) {
   buffer->records.emplace_back(std::move(record));
 }
 
-Logger::RecoveryResult Logger::FailRecovery(const WalScanResult &wal) {
-  SPDLOG_CRITICAL("Durability Error: {0}, errno {1}",
-                  wal.detail, wal.error_number);
-  PublishFailure(wal.error_number != 0 ? wal.error_number : EIO);
+Logger::RecoveryResult Logger::FailRecovery(const std::string &detail,
+                                            int error_number) {
+  SPDLOG_CRITICAL("Durability Error: {0}, errno {1}", detail, error_number);
+  PublishFailure(error_number != 0 ? error_number : EIO);
   RecoveryResult result;
   result.status = RecoveryStatus::kFailed;
   return result;
 }
 
-Logger::RecoveryResult Logger::Recover(const std::vector<Replay> &passes) {
+Logger::RecoveryResult Logger::Recover(const Recovery &recovery) {
   // Every startup reads the checkpoint: its publication waited for the end
   // epoch to become durable, so that epoch binds even when nothing is
   // replayed.
   auto checkpoint = EpochScanCheckpoint::Load(work_dir_);
   if (checkpoint.status == EpochScanCheckpoint::LoadResult::Status::kUnusable) {
     // The log it covered may be recycled, so there is nothing to fall back on.
-    WalScanResult failed;
-    failed.detail = "the checkpoint is unusable: " + checkpoint.detail;
-    return FailRecovery(failed);
+    return FailRecovery("the checkpoint is unusable: " + checkpoint.detail, 0);
+  }
+  const bool loaded =
+      checkpoint.status == EpochScanCheckpoint::LoadResult::Status::kOk;
+
+  std::vector<EpochScanCheckpoint::Run> runs;
+  std::string detail;
+  if (loaded && recovery.checkpoint &&
+      !EpochScanCheckpoint::plan_chunks(work_dir_, runs, &detail)) {
+    return FailRecovery("the checkpoint is unusable: " + detail, 0);
+  }
+  const WalPosition start = checkpoint.redo_start;
+  std::vector<uint64_t> numbers;
+  const WalScanResult listed = wal_.list_segments(start, numbers);
+  if (listed.status != WalScanResult::Status::kOk) {
+    return FailRecovery(listed.detail, listed.error_number);
   }
 
-  // Each pass replays the checkpoint chunk by chunk, then the log. The first
-  // scan repairs the tail, so a later one reads the same frames.
-  WalScanResult wal;
-  for (size_t i = 0; i < passes.size(); ++i) {
-    if (checkpoint.status == EpochScanCheckpoint::LoadResult::Status::kOk &&
-        passes[i]) {
-      std::string detail;
-      if (!EpochScanCheckpoint::ReadChunks(work_dir_, passes[i], &detail)) {
-        WalScanResult failed;
-        failed.detail = "the checkpoint is unusable: " + detail;
-        return FailRecovery(failed);
+  // The tasks: the checkpoint's runs, largest first, then the log's segments
+  // from the redo start, newest first.
+  std::vector<WalSegmentScan> scans(numbers.size());
+  const auto run_task = [&](size_t task, unsigned worker) -> std::string {
+    if (task < runs.size()) {
+      const auto apply = [&](const CheckpointChunk &chunk) {
+        recovery.checkpoint(chunk, worker);
+      };
+      std::string error;
+      if (!EpochScanCheckpoint::apply_run(work_dir_, runs[task], apply,
+                                          &error)) {
+        return "the checkpoint is unusable: " + error;
       }
+      return {};
     }
-    wal = wal_.Scan(checkpoint.start_epoch, passes[i], checkpoint.redo_start);
-    if (wal.status != WalScanResult::Status::kOk) return FailRecovery(wal);
+    const size_t i = numbers.size() - 1 - (task - runs.size());
+    Replay replay;
+    if (recovery.log) {
+      replay = [&](const LogRecords &records) {
+        recovery.log(records, worker);
+      };
+    }
+    scans[i] = wal_.scan_segment(numbers[i], i == 0 ? start.offset : 0,
+                                 checkpoint.start_epoch, replay);
+    return {};
+  };
+  const std::string failure =
+      run_tasks(runs.size() + numbers.size(), recovery.threads, run_task);
+  if (!failure.empty()) return FailRecovery(failure, 0);
+
+  const WalScanResult wal = wal_.finish_scans(start, scans);
+  if (wal.status != WalScanResult::Status::kOk) {
+    return FailRecovery(wal.detail, wal.error_number);
   }
   RecoveryResult result;
 
-  if (checkpoint.status == EpochScanCheckpoint::LoadResult::Status::kOk) {
+  if (loaded) {
     SPDLOG_INFO(
         "Recovering from the checkpoint of epoch {0}: {1} frames of "
         "{2} bytes are covered by it and are not replayed",
@@ -111,7 +178,7 @@ Logger::RecoveryResult Logger::Recover(const std::vector<Replay> &passes) {
   // A quiet log can end before the checkpoint's end epoch. Publication
   // waited for that epoch, so recovery must also resume above it.
   result.durable_epoch = wal.last_epoch;
-  if (checkpoint.status == EpochScanCheckpoint::LoadResult::Status::kOk) {
+  if (loaded) {
     result.durable_epoch = std::max(wal.last_epoch, checkpoint.end_epoch);
   }
   durable_epoch_.store(result.durable_epoch, std::memory_order_seq_cst);

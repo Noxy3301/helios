@@ -474,11 +474,13 @@ TEST_F(LoggerDurabilityTest, RecoverReportsTheDurableEpochOfAnExistingLog) {
 
   Logger reopened(config_);
   std::vector<std::string> keys;
-  const auto recovered = reopened.Recover({[&keys](const LogRecords &batch) {
+  helios::storage::wal::Recovery recovery;
+  recovery.log = [&keys](const LogRecords &batch, unsigned) {
     for (const auto &record : batch) {
       for (const auto &write : record.writes) keys.push_back(write.key);
     }
-  }});
+  };
+  const auto recovered = reopened.Recover(recovery);
   ASSERT_EQ(recovered.status, Logger::RecoveryStatus::kOk);
   EXPECT_EQ(recovered.durable_epoch, 8u);
   EXPECT_EQ(reopened.GetDurableEpoch(), 8u);

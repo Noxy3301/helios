@@ -16,7 +16,10 @@
 #include <fstream>
 #include <functional>
 #include <future>
+#include <map>
+#include <mutex>
 #include <optional>
+#include <set>
 #include <string>
 #include <thread>
 #include <vector>
@@ -44,6 +47,7 @@ struct CloseWriteOnExit {
   ~CloseWriteOnExit() { pipe.close_write(); }
 };
 
+using helios::storage::wal::CheckpointChunk;
 using helios::storage::wal::EpochScanCheckpoint;
 using helios::storage::wal::LogRecords;
 using helios::storage::wal::Wal;
@@ -134,50 +138,58 @@ class EpochScanCheckpointTest : public ::testing::Test {
     return hits;
   }
 
-  // What the published checkpoint holds: one record per chunk.
-  LogRecords CheckpointRecords() const {
-    LogRecords records;
+  // One record of the published checkpoint, copied out of its chunk.
+  struct Entry {
+    uint32_t index_id;
+    std::string key;
+    std::string value;
+  };
+  using Chunks = std::vector<std::vector<Entry>>;
+
+  Chunks CheckpointRecords() const {
+    Chunks chunks;
     const auto checkpoint = EpochScanCheckpoint::Load(work_dir_);
     EXPECT_EQ(checkpoint.status, EpochScanCheckpoint::LoadResult::Status::kOk);
     std::string detail;
-    EXPECT_TRUE(EpochScanCheckpoint::ReadChunks(
-        work_dir_,
-        [&records](const LogRecords &chunk) {
-          records.insert(records.end(), chunk.begin(), chunk.end());
-        },
-        &detail))
+    std::vector<EpochScanCheckpoint::Run> runs;
+    EXPECT_TRUE(EpochScanCheckpoint::plan_chunks(work_dir_, runs, &detail))
         << detail;
-    return records;
+    for (const auto &run : runs) {
+      EXPECT_TRUE(EpochScanCheckpoint::apply_run(
+          work_dir_, run,
+          [&chunks](const CheckpointChunk &chunk) {
+            auto &copy = chunks.emplace_back();
+            for (const auto &entry : chunk.entries) {
+              copy.push_back({chunk.index_id, std::string(entry.key),
+                              std::string(entry.value)});
+            }
+          },
+          &detail))
+          << detail;
+    }
+    return chunks;
   }
 
   // The row value the checkpoint holds for `key`, if it holds one.
-  static std::optional<std::string> RowInCheckpoint(const LogRecords &records,
+  static std::optional<std::string> RowInCheckpoint(const Chunks &chunks,
                                                     const std::string &key) {
-    for (const auto &record : records) {
-      for (const auto &write : record.writes) {
-        if (write.secondary_op !=
-                helios::storage::wal::SecondaryIndexOp::kNone ||
-            write.key != key)
-          continue;
-        return TestHelper::RowPayload(write.buffer);
+    for (const auto &chunk : chunks) {
+      for (const auto &entry : chunk) {
+        if (entry.index_id == 0 && entry.key == key)
+          return TestHelper::RowPayload(entry.value);
       }
     }
     return std::nullopt;
   }
 
-  // The primary keys the checkpoint lists under a secondary key, over every
-  // entry it holds for that key.
+  // The primary keys the checkpoint holds under a secondary key.
   static std::vector<std::string> IndexEntryInCheckpoint(
-      const LogRecords &records, const std::string &key) {
+      const Chunks &chunks, const std::string &key) {
     std::vector<std::string> primary_keys;
-    for (const auto &record : records) {
-      for (const auto &write : record.writes) {
-        if (write.secondary_op !=
-                helios::storage::wal::SecondaryIndexOp::kFull ||
-            write.key != key)
-          continue;
-        primary_keys.insert(primary_keys.end(), write.primary_keys.begin(),
-                            write.primary_keys.end());
+    for (const auto &chunk : chunks) {
+      for (const auto &entry : chunk) {
+        if (entry.index_id != 0 && entry.key == key)
+          primary_keys.push_back(entry.value);
       }
     }
     return primary_keys;
@@ -277,8 +289,11 @@ TEST_F(EpochScanCheckpointTest, ADamagedCheckpointIsRefused) {
   EXPECT_EQ(EpochScanCheckpoint::Load(work_dir_).status,
             EpochScanCheckpoint::LoadResult::Status::kOk);
   std::string detail;
-  EXPECT_FALSE(EpochScanCheckpoint::ReadChunks(
-      work_dir_, [](const LogRecords &) {}, &detail));
+  std::vector<EpochScanCheckpoint::Run> runs;
+  ASSERT_TRUE(EpochScanCheckpoint::plan_chunks(work_dir_, runs, &detail));
+  ASSERT_EQ(runs.size(), 1u);
+  EXPECT_FALSE(EpochScanCheckpoint::apply_run(
+      work_dir_, runs[0], [](const CheckpointChunk &) {}, &detail));
   EXPECT_NE(detail.find("checksum"), std::string::npos) << detail;
 
   // One byte of the header, which its own checksum covers.
@@ -310,12 +325,61 @@ TEST_F(EpochScanCheckpointTest, ACheckpointOverSeveralChunksHoldsEveryRow) {
 
   const auto records = CheckpointRecords();
   EXPECT_GT(records.size(), 1u);
-  size_t writes = 0;
-  for (const auto &record : records) writes += record.writes.size();
-  EXPECT_EQ(writes, rows);
+  size_t entries = 0;
+  for (const auto &chunk : records) entries += chunk.size();
+  EXPECT_EQ(entries, rows);
   for (size_t i = 0; i < rows; ++i) {
     EXPECT_EQ(RowInCheckpoint(records, "key" + std::to_string(i)), value) << i;
   }
+}
+
+TEST_F(EpochScanCheckpointTest, OneThreadAppliesEachIndexOfTheCheckpoint) {
+  const std::vector<std::string> tables{kTable, "checkpoint_test_b"};
+  const std::string value(32 * 1024, 'v');
+  const size_t rows = EpochScanCheckpoint::kChunkBytes / value.size() + 8;
+  {
+    auto config = MakeConfig();
+    helios::storage::Database db(config);
+    for (const auto &table : tables) {
+      TestHelper::CreateTable(db, table, value.size());
+      ASSERT_TRUE(db.CreateSecondaryIndex(
+          table, kIndex, helios::storage::IndexConstraint::kNone));
+      for (size_t i = 0; i < rows; i += 16) {
+        std::vector<TestHelper::RowWrite> writes;
+        std::vector<TestHelper::IndexOp> index_ops;
+        for (size_t j = i; j < std::min(i + 16, rows); ++j) {
+          const std::string key = "key" + std::to_string(j);
+          writes.push_back({table, key, TestHelper::Row(value)});
+          index_ops.push_back({table, kIndex, "s" + std::to_string(j), key});
+        }
+        std::string reason;
+        ASSERT_TRUE(
+            TestHelper::CommitRows(db, {}, writes, index_ops, {}, reason))
+            << reason;
+      }
+    }
+    ASSERT_TRUE(db.WriteCheckpoint());
+  }
+
+  std::mutex mutex;
+  size_t chunks = 0;
+  std::map<std::string, std::set<unsigned>> appliers;
+  helios::storage::wal::Recovery recovery;
+  recovery.threads = 4;
+  recovery.checkpoint = [&](const CheckpointChunk &chunk, unsigned worker) {
+    std::lock_guard<std::mutex> lock(mutex);
+    ++chunks;
+    appliers[std::to_string(chunk.table_id) + "/" +
+             std::to_string(chunk.index_id)]
+        .insert(worker);
+  };
+  helios::storage::wal::Logger logger(MakeConfig());
+  ASSERT_EQ(logger.Recover(recovery).status,
+            helios::storage::wal::Logger::RecoveryStatus::kOk);
+  EXPECT_EQ(appliers.size(), 2 * tables.size());
+  EXPECT_GT(chunks, appliers.size());
+  for (const auto &[scope, threads] : appliers)
+    EXPECT_EQ(threads.size(), 1u) << scope;
 }
 
 TEST_F(EpochScanCheckpointTest, ATruncatedCheckpointIsRefused) {
