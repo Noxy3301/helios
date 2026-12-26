@@ -33,23 +33,21 @@ Tidword PublishedTid(Tidword commit_tid, const Record &item) {
 
 // Upper bounds on the msgpack bytes a record adds around its strings: the
 // record, epoch and write-list headers, and per write its array header, three
-// string headers, the TID, table id, index id, key list and op.
+// string headers, the TID, table id, index id and op.
 constexpr size_t kLogRecordFraming = 11;
-constexpr size_t kLogWriteFraming = 38;
+constexpr size_t kLogWriteFraming = 37;
 
-// Packs one write as LogRecord::Write's MSGPACK_DEFINE does. A commit logs no
-// primary-key list, which packs as an empty array.
+// Packs one write as LogRecord::Write's MSGPACK_DEFINE does.
 void pack_write(msgpack::packer<wal::PackedLogRecord> &pk, std::string_view key,
                 std::string_view buffer, Tidword tid, uint32_t table_id,
                 uint32_t index_id, wal::SecondaryIndexOp op,
                 std::string_view primary_key) {
-  pk.pack_array(8);
+  pk.pack_array(7);
   pk.pack(key);
   pk.pack(buffer);
   pk.pack(tid);
   pk.pack(table_id);
   pk.pack(index_id);
-  pk.pack_array(0);
   pk.pack(op);
   pk.pack(primary_key);
 }

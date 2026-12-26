@@ -13,11 +13,13 @@
 #include <unistd.h>
 #include <xmmintrin.h>
 
+#include <algorithm>
 #include <chrono>
 #include <cstring>
 #include <filesystem>
 #include <optional>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -259,26 +261,17 @@ struct ChunkReader {
   }
 };
 
-// Reads one chunk's entries back as the writes recovery replays: a row as a
-// primary write, an index record as a list of its one primary key.
-bool parse_chunk(const std::vector<uint8_t> &payload,
-                 std::vector<LogRecord::Write> &writes) {
+// Reads one chunk back as views into `payload`.
+bool parse_chunk(const std::vector<uint8_t> &payload, CheckpointChunk &chunk) {
   ChunkReader in{payload.data(), payload.data() + payload.size()};
-  const uint32_t table_id = in.u32();
-  const uint32_t index_id = in.u32();
+  chunk.table_id = in.u32();
+  chunk.index_id = in.u32();
+  chunk.entries.clear();
   while (in.ok && in.p != in.end) {
-    LogRecord::Write &write = writes.emplace_back();
-    write.key = in.bytes(in.u16());
-    write.transaction_id = Tidword(in.u64());
-    const std::string_view value = in.bytes(in.u32());
-    write.table_id = table_id;
-    if (index_id == 0) {
-      write.buffer = value;
-      continue;
-    }
-    write.index_id = index_id;
-    write.primary_keys.emplace_back(value);
-    write.secondary_op = SecondaryIndexOp::kFull;
+    CheckpointChunk::Entry &entry = chunk.entries.emplace_back();
+    entry.key = in.bytes(in.u16());
+    entry.transaction_id = Tidword(in.u64());
+    entry.value = in.bytes(in.u32());
   }
   return in.ok;
 }
@@ -432,9 +425,8 @@ bool EpochScanCheckpoint::CapturePrimaryRow(std::string_view key,
 /**
  * @brief Copies one secondary record's primary key under the same protocol.
  *
- * @details The key is a complete posting list rather than a delta: recovery
- * expands it into adds and then applies the log's own adds and removes by
- * transaction id. A live record's list is its one primary key.
+ * @details Records the entry's one primary key under the entry's TID;
+ * recovery applies it as an insert under the log's TID rule.
  *
  * A non-unique record above the start epoch is skipped as a row is: its last
  * logged delta decides it. A live UNIQUE one is taken at any epoch, since a
@@ -858,9 +850,9 @@ EpochScanCheckpoint::LoadResult EpochScanCheckpoint::Load(
   return checkpoint;
 }
 
-bool EpochScanCheckpoint::ReadChunks(
-    const std::string &work_dir,
-    const std::function<void(const LogRecords &)> &apply, std::string *detail) {
+bool EpochScanCheckpoint::plan_chunks(const std::string &work_dir,
+                                      std::vector<Run> &runs,
+                                      std::string *detail) {
   const std::string path =
       (std::filesystem::path(work_dir) / CheckpointFileName()).string();
   const ScopedFd file(::open(path.c_str(), O_RDONLY | O_CLOEXEC));
@@ -876,46 +868,67 @@ bool EpochScanCheckpoint::ReadChunks(
   uint64_t remaining = GetLe64(size_field);
   off_t off = kHeaderSize;
 
-  // A damaged chunk may ask for too much.
-  try {
-    std::vector<uint8_t> payload;
-    while (remaining != 0) {
-      uint8_t prefix[kChunkPrefixSize];
-      if (remaining < sizeof(prefix)) {
-        return refuse(detail, "the checkpoint ends inside a chunk prefix");
-      }
-      if (!ReadAll(file.fd, prefix, sizeof(prefix), off)) {
-        return refuse(detail, "a checkpoint chunk prefix cannot be read");
-      }
-      remaining -= sizeof(prefix);
-      off += sizeof(prefix);
-
-      const uint32_t payload_len = GetLe32(prefix);
-      if (payload_len > remaining) {
-        return refuse(detail, "a checkpoint chunk runs past the payload");
-      }
-      payload.resize(payload_len);
-      if (!ReadAll(file.fd, payload.data(), payload_len, off)) {
-        return refuse(detail, "a checkpoint chunk cannot be read");
-      }
-      remaining -= payload_len;
-      off += payload_len;
-
-      Crc32c crc;
-      crc.Update(payload.data(), payload.size());
-      if (crc.Finish() != GetLe32(prefix + sizeof(uint32_t))) {
-        return refuse(detail, "a checkpoint chunk checksum does not hold");
-      }
-
-      LogRecords records(1);
-      if (!parse_chunk(payload, records[0].writes)) {
-        return refuse(detail, "a checkpoint chunk does not parse");
-      }
-      apply(records);
+  // Group the chunks of one index into a run by their prefix and scope; the
+  // checksum is checked when the run is applied.
+  std::unordered_map<uint64_t, size_t> run_of;
+  while (remaining != 0) {
+    uint8_t head[kChunkPrefixSize + kChunkScopeSize];
+    if (remaining < sizeof(head)) {
+      return refuse(detail, "the checkpoint ends inside a chunk head");
     }
-  } catch (const std::exception &e) {
-    return refuse(
-        detail, std::string("a checkpoint chunk cannot be held: ") + e.what());
+    if (!ReadAll(file.fd, head, sizeof(head), off)) {
+      return refuse(detail, "a checkpoint chunk head cannot be read");
+    }
+    remaining -= kChunkPrefixSize;
+    off += kChunkPrefixSize;
+
+    const uint32_t payload_len = GetLe32(head);
+    if (payload_len < kChunkScopeSize || payload_len > remaining) {
+      return refuse(detail, "a checkpoint chunk runs past the payload");
+    }
+    const uint64_t scope = uint64_t{GetLe32(head + kChunkPrefixSize)} << 32 |
+                           GetLe32(head + kChunkPrefixSize + sizeof(uint32_t));
+    const auto [it, fresh] = run_of.try_emplace(scope, runs.size());
+    if (fresh) runs.emplace_back();
+    runs[it->second].chunks.push_back(
+        {off, payload_len, GetLe32(head + sizeof(uint32_t))});
+    runs[it->second].bytes += payload_len;
+    remaining -= payload_len;
+    off += payload_len;
+  }
+  std::stable_sort(runs.begin(), runs.end(), [](const Run &a, const Run &b) {
+    return a.bytes > b.bytes;
+  });
+  return true;
+}
+
+bool EpochScanCheckpoint::apply_run(
+    const std::string &work_dir, const Run &run,
+    const std::function<void(const CheckpointChunk &)> &apply,
+    std::string *detail) {
+  const std::string path =
+      (std::filesystem::path(work_dir) / CheckpointFileName()).string();
+  const ScopedFd file(::open(path.c_str(), O_RDONLY | O_CLOEXEC));
+  if (file.fd < 0) {
+    return refuse(detail,
+                  "open " + path + " (errno " + std::to_string(errno) + ")");
+  }
+  std::vector<uint8_t> payload;
+  CheckpointChunk chunk;
+  for (const auto &at : run.chunks) {
+    payload.resize(at.len);
+    if (!ReadAll(file.fd, payload.data(), payload.size(), at.off)) {
+      return refuse(detail, "a checkpoint chunk cannot be read");
+    }
+    Crc32c crc;
+    crc.Update(payload.data(), payload.size());
+    if (crc.Finish() != at.crc) {
+      return refuse(detail, "a checkpoint chunk checksum does not hold");
+    }
+    if (!parse_chunk(payload, chunk)) {
+      return refuse(detail, "a checkpoint chunk does not parse");
+    }
+    apply(chunk);
   }
   return true;
 }

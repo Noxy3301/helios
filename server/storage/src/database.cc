@@ -24,12 +24,18 @@
 
 #include "helios/database.h"
 
+#include <xmmintrin.h>
+
 #include <algorithm>
 #include <chrono>
 #include <memory>
 #include <mutex>
+#include <optional>
+#include <stdexcept>
 #include <string>
+#include <thread>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "helios/config.h"
@@ -46,165 +52,173 @@ namespace {
 // Orders TID words by epoch and tid, leaving out the status bits.
 uint64_t tid_order(Tidword tid) { return tid.obj >> 3; }
 
-// Applies one primary key joining or leaving a secondary entry. Of two
-// writes with one TID, the later wins.
-void replay_secondary(index::SecondaryIndex &index, const std::string &key,
-                      std::string_view primary_key, Tidword tid, bool insert) {
-  // A UNIQUE entry holds the primary key its newest commit left, under the
-  // word of the newest insert.
-  if (index.constraint == IndexConstraint::kUnique) {
-    auto *item = static_cast<UniqueRecord *>(index.tree.Get(key));
-    if (item != nullptr &&
-        tid_order(tid) < tid_order(item->transaction_id.load())) {
-      return;
-    }
-    if (!insert) {
-      // Leaving a key the entry does not hold changes nothing.
-      if (item == nullptr || item->primary_key() != primary_key) return;
-      index.tree.Remove(key);
-      return;
-    }
-    if (item == nullptr)
-      item = static_cast<UniqueRecord *>(index.tree.GetOrInsert(key, true));
-    item->set_primary_key(primary_key);
-    tid.absent = false;
-    item->transaction_id.store(tid);
-    return;
-  }
+// What one recovery worker replayed. Workers fill theirs at the same time, so
+// each has its own cache lines.
+struct alignas(64) Replayed {
+  EpochNumber highest_epoch = 1;
+  // Live rows added minus removed; another worker may have added a row that
+  // this one removes.
+  std::unordered_map<Table *, int64_t> rows;
+  // Records to remove after the join, if their word is still absent.
+  std::vector<std::pair<index::MasstreeIndex *, std::string>> tombstones;
+};
 
-  // A non-unique index record is present exactly when its newest write adds
-  // it. Its key is join_entry of the two, and its pk_len the length that key
-  // adds past the secondary key.
-  const std::string record_key = index::join_entry(index, key, primary_key);
-  IndexRecord *item = index.tree.Get(record_key);
-  if (item != nullptr &&
-      tid_order(tid) < tid_order(item->transaction_id.load())) {
-    return;
-  }
-  if (!insert) {
-    if (item != nullptr) index.tree.Remove(record_key);
-    return;
-  }
-  if (item == nullptr) item = index.tree.GetOrInsert(record_key, true);
-  static_cast<NonUniqueRecord *>(item)->set_pk_len(record_key.size() -
-                                                   key.size());
-  tid.absent = false;
-  item->transaction_id.store(tid);
-}
-
-/**
- * @brief Applies one batch of records to the indexes: every secondary entry,
- *        and each primary key's newest TID word.
- *
- * @details Writes run in TID order. After the checkpoint each batch holds one
- * epoch, in ascending order, so only a checkpoint word can be newer than a
- * write applied after it. A delete, or an entry left without primary keys, is
- * unlinked and freed at once: no later write is older, and nothing else
- * reaches the indexes yet. Rows wait for replay_rows.
- *
- * @param[in,out] highest_epoch Raised to the epoch of every write.
- */
-void replay_keys(TableDictionary &tables, const wal::LogRecords &records,
-                 EpochNumber &highest_epoch) {
-  std::vector<const wal::LogRecord::Write *> writes;
-  for (const auto &record : records) {
-    for (const auto &write : record.writes) writes.push_back(&write);
-  }
-  std::stable_sort(
-      writes.begin(), writes.end(), [](const auto *lhs, const auto *rhs) {
-        return tid_order(lhs->transaction_id) < tid_order(rhs->transaction_id);
-      });
-
-  for (const auto *write : writes) {
-    Table *table = tables.get_table(write->table_id);
-    if (table == nullptr || table->GetPaxTable() == nullptr) {
-      SPDLOG_CRITICAL("Recovery failed: PAX schema for table {0} is missing.",
-                      write->table_id);
-      exit(EXIT_FAILURE);
-    }
-    const Tidword tid = write->transaction_id;
-    highest_epoch = std::max<EpochNumber>(highest_epoch, tid.epoch);
-
-    // A primary key keeps its newest write's word; of two with one TID, the
-    // first.
-    if (write->secondary_op == wal::SecondaryIndexOp::kNone) {
-      auto &tree = table->GetPrimaryIndex();
-      auto *item = static_cast<RowRecord *>(tree.Get(write->key));
-      if (item != nullptr &&
-          tid_order(tid) <= tid_order(item->transaction_id.load())) {
-        continue;
-      }
-      if (tid.absent) {
-        if (item != nullptr) tree.Remove(write->key);
-        continue;
-      }
-      if (item == nullptr)
-        item = static_cast<RowRecord *>(tree.GetOrInsert(write->key, true));
-      item->transaction_id.store(tid);
+// Takes the record's lock bit and returns the word it held before.
+Tidword lock_record(IndexRecord &item) {
+  for (;;) {
+    Tidword current = item.transaction_id.load();
+    if (current.lock) {
+      _mm_pause();
       continue;
     }
-
-    // An index dropped since, or an earlier one of the same name, has an id
-    // the catalog no longer holds; its writes are skipped.
-    index::SecondaryIndex *index = nullptr;
-    table->ForEachSecondaryIndex(
-        [&](const std::string &, index::SecondaryIndex &candidate) {
-          if (candidate.id == write->index_id) index = &candidate;
-        });
-    if (index == nullptr) continue;
-    // A checkpoint's list counts as one insert per primary key it holds.
-    if (write->secondary_op == wal::SecondaryIndexOp::kFull) {
-      for (const auto &primary_key : write->primary_keys)
-        replay_secondary(*index, write->key, primary_key, tid, true);
-    } else {
-      replay_secondary(*index, write->key, write->secondary_primary_key, tid,
-                       write->secondary_op == wal::SecondaryIndexOp::kInsert);
+    Tidword locked = current;
+    locked.lock = true;
+    if (item.transaction_id.compare_exchange_weak(current, locked)) {
+      return current;
     }
   }
 }
 
+// Throws when the table has no PAX schema: the recovery worker reports it
+// and recovery fails.
+Table &replay_table(TableDictionary &tables, uint32_t table_id) {
+  Table *table = tables.get_table(table_id);
+  if (table == nullptr || table->GetPaxTable() == nullptr) {
+    throw std::runtime_error("PAX schema for table " +
+                             std::to_string(table_id) + " is missing");
+  }
+  return *table;
+}
+
+// The secondary index of catalog id `id`, or null when the table does not
+// hold it.
+index::SecondaryIndex *secondary_index(Table &table, uint32_t id) {
+  index::SecondaryIndex *index = nullptr;
+  table.ForEachSecondaryIndex(
+      [&](const std::string &, index::SecondaryIndex &candidate) {
+        if (candidate.id == id) index = &candidate;
+      });
+  return index;
+}
+
 /**
- * @brief Installs the rows of one batch whose words replay_keys kept.
+ * @brief Applies one primary write if its TID is newer than the record's.
  *
- * @details A row takes its value from the first write carrying the kept word,
- * and a slot of the size class that value needs. A key's row is installed
- * once, and replay_keys has already removed every deleted key, so each
- * install is one live row of its table.
- *
- * @param[in,out] installed Raised by one per row installed, per table.
+ * @details A delete detaches the row and leaves the record as a tombstone. A
+ * record's TID only grows, so a write that is not newer than an unlocked look
+ * at it loses without the lock. Throws when `bytes` do not fit the schema or
+ * no PAX slot is left.
  */
-void replay_rows(TableDictionary &tables, const wal::LogRecords &records,
-                 std::unordered_map<Table *, uint64_t> &installed) {
+void replay_row(Table &table, std::string_view key, std::string_view bytes,
+                Tidword tid, Replayed &out) {
+  auto &tree = table.GetPrimaryIndex();
+  auto &item = *static_cast<RowRecord *>(tree.GetOrInsert(key));
+  if (tid_order(tid) <= tid_order(item.transaction_id.load())) return;
+  pax::PaxTable &store = *table.GetPaxTable();
+  pax::Row row;
+  if (!tid.absent &&
+      !pax::unpack_row(store.schema(),
+                       reinterpret_cast<const std::byte *>(bytes.data()),
+                       bytes.size(), row)) {
+    throw std::runtime_error("value of " + std::string(key) + " in " +
+                             table.Name() + " does not fit PAX");
+  }
+
+  const Tidword held = lock_record(item);
+  if (tid_order(tid) <= tid_order(held)) {
+    item.transaction_id.store(held);
+    return;
+  }
+  const bool live = item.IsLive();
+  if (tid.absent) {
+    if (live) {
+      item.DeleteRow(tid.epoch);
+      --out.rows[&table];
+    }
+    out.tombstones.emplace_back(&tree, std::string(key));
+  } else {
+    if (!item.AllocateSlot(store, row, tid.epoch)) {
+      item.transaction_id.store(held);
+      throw std::runtime_error("no PAX slot for " + std::string(key) + " in " +
+                               table.Name());
+    }
+    item.InstallRow(row, tid.epoch);
+    if (!live) ++out.rows[&table];
+  }
+  tid.lock = false;
+  item.transaction_id.store(tid);
+}
+
+/**
+ * @brief Applies one primary key joining or leaving a secondary entry if its
+ *        TID is not older than the entry's.
+ *
+ * @details The deltas of one commit share a TID and apply in log order. A
+ * detach leaves the record, created if missing, as a tombstone.
+ */
+void replay_secondary(index::SecondaryIndex &index, std::string_view key,
+                      std::string_view primary_key, Tidword tid, bool insert,
+                      Replayed &out) {
+  const bool unique = index.constraint == IndexConstraint::kUnique;
+  std::string tree_key;
+  if (!unique) tree_key = index::join_entry(index, key, primary_key);
+  const std::string_view at = unique ? key : std::string_view(tree_key);
+  IndexRecord &item = *index.tree.GetOrInsert(at);
+  if (tid_order(tid) < tid_order(item.transaction_id.load())) return;
+
+  const Tidword held = lock_record(item);
+  if (tid_order(tid) < tid_order(held)) {
+    item.transaction_id.store(held);
+    return;
+  }
+  if (unique) {
+    static_cast<UniqueRecord &>(item).set_primary_key(
+        insert ? std::optional<std::string_view>(primary_key) : std::nullopt);
+  } else if (insert) {
+    static_cast<NonUniqueRecord &>(item).set_pk_len(tree_key.size() -
+                                                    key.size());
+  }
+  if (!insert) out.tombstones.emplace_back(&index.tree, std::string(at));
+  tid.absent = !insert;
+  tid.lock = false;
+  item.transaction_id.store(tid);
+}
+
+void replay_checkpoint(TableDictionary &tables,
+                       const wal::CheckpointChunk &chunk, Replayed &out) {
+  Table &table = replay_table(tables, chunk.table_id);
+  index::SecondaryIndex *index = nullptr;
+  if (chunk.index_id != 0) {
+    index = secondary_index(table, chunk.index_id);
+    if (index == nullptr) return;
+  }
+  for (const auto &entry : chunk.entries) {
+    const Tidword tid = entry.transaction_id;
+    out.highest_epoch = std::max<EpochNumber>(out.highest_epoch, tid.epoch);
+    if (index == nullptr) {
+      replay_row(table, entry.key, entry.value, tid, out);
+    } else {
+      replay_secondary(*index, entry.key, entry.value, tid, true, out);
+    }
+  }
+}
+
+void replay_log(TableDictionary &tables, const wal::LogRecords &records,
+                Replayed &out) {
   for (const auto &record : records) {
     for (const auto &write : record.writes) {
-      if (write.secondary_op != wal::SecondaryIndexOp::kNone) continue;
-      Table *table = tables.get_table(write.table_id);
-      auto *item =
-          static_cast<RowRecord *>(table->GetPrimaryIndex().Get(write.key));
-      if (item == nullptr) continue;
-
-      pax::PaxTable &store = *table->GetPaxTable();
-      const Tidword tid = item->transaction_id.load();
-      if (item->size() != 0 ||
-          tid_order(write.transaction_id) != tid_order(tid)) {
+      Table &table = replay_table(tables, write.table_id);
+      const Tidword tid = write.transaction_id;
+      out.highest_epoch = std::max<EpochNumber>(out.highest_epoch, tid.epoch);
+      if (write.secondary_op == wal::SecondaryIndexOp::kNone) {
+        replay_row(table, write.key, write.buffer, tid, out);
         continue;
       }
-      pax::Row row;
-      if (!pax::unpack_row(
-              store.schema(),
-              reinterpret_cast<const std::byte *>(write.buffer.data()),
-              write.buffer.size(), row)) {
-        SPDLOG_CRITICAL("Recovery failed: value of {} in {} does not fit PAX",
-                        write.key, write.table_id);
-        exit(EXIT_FAILURE);
-      }
-      if (!item->AllocateSlot(store, row, tid.epoch)) {
-        SPDLOG_CRITICAL("Recovery failed: no PAX slot for {} in {}", write.key,
-                        write.table_id);
-        exit(EXIT_FAILURE);
-      }
-      item->InstallRow(row, tid.epoch);
-      ++installed[table];
+      index::SecondaryIndex *index = secondary_index(table, write.index_id);
+      if (index == nullptr) continue;
+      replay_secondary(*index, write.key, write.secondary_primary_key, tid,
+                       write.secondary_op == wal::SecondaryIndexOp::kInsert,
+                       out);
     }
   }
 }
@@ -271,8 +285,8 @@ Database::Database(const Config &config)
   }
   Recover();
 
-  // The replay enrolled this thread in the Masstree epoch; leaving it lets
-  // other threads reclaim what they retire.
+  // Restoring the indexes enrolled this thread in the Masstree epoch;
+  // leaving it lets other threads reclaim what they retire.
   index::release_thread_epoch();
 
   // Abort the process if the running logger cannot persist its records.
@@ -451,17 +465,18 @@ bool Database::WriteCheckpoint(uint64_t *out_version_retries) {
 
 void Database::Recover() {
   SPDLOG_INFO("Start recovery process");
-  // The first pass leaves each primary key's newest word and every secondary
-  // entry in the indexes; the second installs only the rows that won.
-  EpochNumber highest_epoch = 1;
-  std::unordered_map<Table *, uint64_t> installed;
-  const auto recovered =
-      logger_.Recover({[this, &highest_epoch](const wal::LogRecords &records) {
-                         replay_keys(table_dictionary_, records, highest_epoch);
-                       },
-                       [this, &installed](const wal::LogRecords &records) {
-                         replay_rows(table_dictionary_, records, installed);
-                       }});
+  wal::Recovery recovery;
+  recovery.threads = std::max(1u, std::thread::hardware_concurrency());
+
+  std::vector<Replayed> replayed(recovery.threads);
+  recovery.checkpoint = [this, &replayed](const wal::CheckpointChunk &chunk,
+                                          unsigned w) {
+    replay_checkpoint(table_dictionary_, chunk, replayed[w]);
+  };
+  recovery.log = [this, &replayed](const wal::LogRecords &records, unsigned w) {
+    replay_log(table_dictionary_, records, replayed[w]);
+  };
+  const wal::Logger::RecoveryResult recovered = logger_.Recover(recovery);
   if (recovered.status != wal::Logger::RecoveryStatus::kOk) {
     SPDLOG_CRITICAL(
         "Recovery failed: the write-ahead log could not be read; refusing to "
@@ -470,17 +485,35 @@ void Database::Recover() {
   }
   SPDLOG_DEBUG("  Durable epoch is resumed from {0}", recovered.durable_epoch);
 
+  // Remove the records whose word is absent once the workers have joined.
+  for (const auto &worker : replayed) {
+    for (const auto &[tree, key] : worker.tombstones) {
+      IndexRecord *item = tree->Get(key);
+      if (item != nullptr && item->transaction_id.load().absent) {
+        tree->Remove(key);
+      }
+    }
+  }
+
+  EpochNumber highest_epoch = 1;
+  std::unordered_map<Table *, int64_t> rows;
+  for (const auto &worker : replayed) {
+    highest_epoch = std::max(highest_epoch, worker.highest_epoch);
+    for (const auto &[table, n] : worker.rows) rows[table] += n;
+  }
+
   const EpochNumber resumed_epoch =
       ResumeEpochAbove(std::max(highest_epoch, recovered.durable_epoch));
   SPDLOG_DEBUG("  Global epoch is resumed from {0}", resumed_epoch);
   epoch_framework_.SetGlobalEpoch(resumed_epoch);
-  uint64_t total = 0;
-  for (const auto &[table, rows] : installed) {
-    recovered_row_counts_.emplace(table->Name(), rows);
-    total += rows;
+  uint64_t live = 0;
+  for (const auto &[table, n] : rows) {
+    if (n <= 0) continue;
+    recovered_row_counts_.emplace(table->Name(), n);
+    live += n;
   }
-  SPDLOG_INFO("Finish recovery process: {} rows in {} tables", total,
-              installed.size());
+  SPDLOG_INFO("Finish recovery process: {} rows in {} tables", live,
+              recovered_row_counts_.size());
 }
 
 }  // namespace helios::storage

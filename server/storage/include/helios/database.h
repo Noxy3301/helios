@@ -89,8 +89,8 @@ class Database {
   /**
    * @brief The live rows each table held when recovery finished.
    *
-   * @details Counted while the rows are installed: a key deleted by its
-   * newest write, and an older version of a key, are not counted. A table
+   * @details Counted as replay installs and deletes rows: a key deleted by
+   * its newest write, and an older version of a key, are not counted. A table
    * that recovered no rows has no entry. Fixed after construction; commits
    * do not move it.
    *
@@ -460,8 +460,9 @@ class Database {
   std::function<void(EpochNumber)> MakeEpochHook();
 
   /**
-   * @brief Replays the checkpoint and the WAL into the indexes, one batch of
-   * records at a time, and resumes the global epoch.
+   * @brief Applies the checkpoint and the WAL, each read once, on a pool of
+   * threads, removes the tombstones that leaves, and resumes the global
+   * epoch.
    * @details A secondary write whose index id the catalog does not hold
    * belongs to a dropped index and is skipped.
    * @note Refuses startup if a table cannot be restored.

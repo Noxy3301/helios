@@ -28,6 +28,7 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <functional>
 #include <map>
 #include <mutex>
 #include <string>
@@ -48,6 +49,21 @@ class Framework;
 }
 
 namespace wal {
+
+/**
+ * @brief What recovery applies and on how many threads.
+ *
+ * @details Each callback gets the index, below `threads`, of the worker
+ * calling it. A worker applies a checkpoint run's chunks in file order and
+ * a segment's frames in log order; nothing orders one task against
+ * another. An empty `log` callback only reads the segments, and an empty
+ * `checkpoint` callback skips the checkpoint's chunks.
+ */
+struct Recovery {
+  std::function<void(const CheckpointChunk &, unsigned)> checkpoint;
+  std::function<void(const LogRecords &, unsigned)> log;
+  unsigned threads{1};
+};
 
 /**
  * @brief Owns the WAL, per-producer buffers and the logger thread that
@@ -91,19 +107,22 @@ class Logger {
   void Enqueue(PackedLogRecord record);
 
   /**
-   * @brief Loads the checkpoint, scans the log from its redo start and zeroes
-   * the tail at the first invalid record.
-   * @details On success it sets the durable epoch from the log and any
-   * published checkpoint, and returns it. On kFailed, durable_epoch is 0. A
-   * damaged checkpoint fails recovery: the log it covered may be gone.
-   * @param passes Run in order, each over the checkpoint's records when they
-   * were loaded and then the log's records one epoch at a time, as
-   * Wal::Scan hands them on; the log is read once per pass. An empty pass
-   * only reads. Holds at least one.
+   * @brief Loads the checkpoint, reads it and the log from its redo start on
+   * up to `recovery.threads` threads, none when there is no task, then checks
+   * the log's segments and zeroes the tail at the first invalid record.
+   * @details The checkpoint is read when it was loaded and `checkpoint` is
+   * set. Each segment from the redo start is read once unless a task fails,
+   * and frames above the checkpoint's start epoch are handed to `log`. The
+   * threads exist only during the call. On success it sets the durable epoch
+   * from the log and any published checkpoint, and returns it. On kFailed,
+   * durable_epoch is 0. A checkpoint that fails to load fails recovery, as does
+   * a damaged chunk when `checkpoint` is set: the log it covered may be gone.
+   * So do a callback that throws and a log Wal::finish_scans refuses; frames of
+   * such a log may already have been applied.
    * @note Runs before the logger thread starts and before the database
    * accepts work.
    */
-  RecoveryResult Recover(const std::vector<Replay> &passes = {Replay()});
+  RecoveryResult Recover(const Recovery &recovery = Recovery());
 
   /**
    * @brief Starts the logger thread after recovery, before epoch
@@ -239,7 +258,7 @@ class Logger {
    */
   void LoggerThread();
 
-  RecoveryResult FailRecovery(const WalScanResult &wal);
+  RecoveryResult FailRecovery(const std::string &detail, int error_number);
   void PublishDurable(EpochNumber durable_epoch);
   void PublishFailure(int error_number);
   void PublishStopped();

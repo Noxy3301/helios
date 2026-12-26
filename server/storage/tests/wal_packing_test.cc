@@ -67,8 +67,8 @@ std::string Filled(size_t i, char c) {
   return std::string(kLengths[i % kLengthCount], c);
 }
 
-// Primary rows, deletes, secondary deltas and a full list, first all in one
-// record and then one per record.
+// Primary rows, deletes and secondary deltas, first all in one record and
+// then one per record.
 LogRecords VariedRecords() {
   std::vector<Write> writes;
   for (size_t i = 0; i < kLengthCount; ++i) {
@@ -96,15 +96,6 @@ LogRecords VariedRecords() {
   erased.transaction_id.absent = true;
   erased.table_id = 1;
   writes.push_back(erased);
-
-  Write full;
-  full.key = "full";
-  full.transaction_id = Tidword(kTids[7]);
-  full.table_id = 1;
-  full.index_id = 1;
-  full.secondary_op = SecondaryIndexOp::kFull;
-  for (size_t i = 0; i < 20; ++i) full.primary_keys.push_back(Filled(i, 'f'));
-  writes.push_back(full);
 
   LogRecords records(1);
   records[0].epoch = kEpochs[6];
@@ -327,7 +318,6 @@ TEST_F(WalPackingTest, ACommitRecordIsTheLogRecordPacking) {
       const Write &e = expected[i];
       EXPECT_TRUE(a.key == e.key && a.buffer == e.buffer &&
                   a.table_id == e.table_id && a.index_id == e.index_id &&
-                  a.primary_keys == e.primary_keys &&
                   a.secondary_op == e.secondary_op &&
                   a.secondary_primary_key == e.secondary_primary_key &&
                   a.transaction_id.absent == e.transaction_id.absent)

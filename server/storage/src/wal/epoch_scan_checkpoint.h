@@ -8,6 +8,8 @@
 #ifndef HELIOS_STORAGE_SRC_WAL_EPOCH_SCAN_CHECKPOINT_H
 #define HELIOS_STORAGE_SRC_WAL_EPOCH_SCAN_CHECKPOINT_H
 
+#include <sys/types.h>
+
 #include <cstdint>
 #include <functional>
 #include <mutex>
@@ -137,25 +139,47 @@ class EpochScanCheckpoint {
 
   /**
    * @brief Validates the header of the published checkpoint of `work_dir`, if
-   * there is a usable one. ReadChunks reads what it holds.
+   * there is a usable one. plan_chunks and apply_run read what it holds.
    * @param[in] work_dir The directory the database logs into.
    * @return The file's status and, when Ok, its epoch bounds.
    */
   static LoadResult Load(const std::string &work_dir);
 
+  struct Chunk {
+    off_t off;
+    uint32_t len;
+    uint32_t crc;
+  };
+
+  // The chunks of one index, in file order; one thread applies them in that
+  // order.
+  struct Run {
+    std::vector<Chunk> chunks;
+    uint64_t bytes{0};
+  };
+
   /**
-   * @brief Reads the published checkpoint's chunks in file order, holding one
-   * in memory at a time.
+   * @brief Finds every chunk of the published checkpoint from its prefix and
+   * scope, and groups the chunks of one index into a run, largest run first.
    * @pre Load returned kOk for `work_dir`.
-   * @param[in] work_dir The directory the database logs into.
-   * @param[in] apply Called once per chunk with its one record, which is valid
-   * only during the call.
-   * @param[out] detail Why the read failed, when it returns false. Not null.
-   * @return Whether every chunk is intact and the chunks fill the payload.
+   * @param[out] detail Why the plan failed, when it returns false. Not null.
+   * @return Whether the chunk prefixes fill the payload.
    */
-  static bool ReadChunks(const std::string &work_dir,
-                         const std::function<void(const LogRecords &)> &apply,
-                         std::string *detail);
+  static bool plan_chunks(const std::string &work_dir, std::vector<Run> &runs,
+                          std::string *detail);
+
+  /**
+   * @brief Reads, checks and applies the chunks of one run in file order.
+   * @param[in] apply Called once per chunk with the chunk, whose views are
+   * valid only during the call.
+   * @param[out] detail Why the read failed, when it returns false. Not null.
+   * @return Whether every chunk was read and is intact. An exception `apply`
+   * throws passes to the caller.
+   */
+  static bool apply_run(
+      const std::string &work_dir, const Run &run,
+      const std::function<void(const CheckpointChunk &)> &apply,
+      std::string *detail);
 
   /**
    * @brief Name of the published checkpoint inside the working directory.
