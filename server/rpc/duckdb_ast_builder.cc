@@ -272,6 +272,46 @@ unique_ptr<ParsedExpression> CastTo(Builder& b, const Resolved::Expr& child,
     return make_uniq<duckdb::CastExpression>(target, std::move(built));
 }
 
+// Whether DuckDB holds the expression's value exactly at the wire scale: a
+// literal, a base table column, or an arithmetic result. A derived column can
+// hold an AVG as DOUBLE under a DECIMAL wire type.
+bool holds_exact_type(const Builder& b, const Resolved::Expr& expr) {
+    const auto id = expr.result_type().id();
+    if (id != Resolved::DECIMAL && id != Resolved::INT64) return false;
+    if (expr.has_column()) {
+        const auto found = b.relations.find(expr.column().relation_id());
+        return found != b.relations.end() && found->second.desc != nullptr &&
+               expr.column().column_ordinal() < found->second.column_count;
+    }
+    return expr.has_literal() || expr.has_arithmetic();
+}
+
+// DuckDB caps + and - of two operands of at most 18 digits at 18 digits, and
+// * too when its result scale is below 18, and raises past the cap. Casts the
+// left operand of a decimal + - * to at least 19 digits, which lifts the cap.
+unique_ptr<ParsedExpression> lift_digit_cap(const Builder& b,
+                                            const Resolved::Arithmetic& arith,
+                                            unique_ptr<ParsedExpression> left) {
+    if (arith.result_as().id() != Resolved::DECIMAL ||
+        arith.op() == Resolved::Arithmetic::DIV ||
+        arith.op() == Resolved::Arithmetic::MOD ||
+        !holds_exact_type(b, arith.left()) ||
+        !holds_exact_type(b, arith.right())) {
+        return left;
+    }
+    const auto& type = arith.left().result_type();
+    uint32_t precision = 19;
+    uint32_t scale = 0;
+    if (type.id() == Resolved::DECIMAL) {
+        precision = std::max(precision, type.precision());
+        scale = type.scale();
+    }
+    return make_uniq<duckdb::CastExpression>(
+        LogicalType::DECIMAL(static_cast<uint8_t>(precision),
+                             static_cast<uint8_t>(scale)),
+        std::move(left));
+}
+
 ExpressionType ComparisonOp(Builder& b, Resolved::Comparison::Op op) {
     switch (op) {
         case Resolved::Comparison::EQ:
@@ -592,6 +632,7 @@ unique_ptr<ParsedExpression> BuildExpr(Builder& b, const Resolved::Expr& expr) {
             if (left == nullptr) return nullptr;
             auto right = BuildExpr(b, arith.right());
             if (right == nullptr) return nullptr;
+            left = lift_digit_cap(b, arith, std::move(left));
             if (arith.result_as().id() == Resolved::DOUBLE) {
                 left = CastTo(b, arith.left(), arith.result_as(),
                               std::move(left));
