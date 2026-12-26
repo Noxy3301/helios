@@ -1618,8 +1618,12 @@ void execute_duckdb_query(
         }
         table_view.columns.push_back(std::move(spec));
       }
-      handles[static_cast<size_t>(i)] =
-          reinterpret_cast<uintptr_t>(&table_view);
+      // Equal handles let DuckDB compute a subplan the statement repeats
+      // once.
+      const auto first = std::find_if(
+          table_views.begin(), table_views.begin() + i,
+          [&](const PaxTableView& view) { return view.table == table; });
+      handles[static_cast<size_t>(i)] = reinterpret_cast<uintptr_t>(&*first);
     }
 
     ensure_duckdb_scan_registered();
