@@ -744,6 +744,14 @@ bool build_func(Builder& b, Item_func* function, Resolved::Expr* out) {
                         return false;
                     }
                 }
+                // DuckDB counts UTF-8 characters, MySQL the bytes of a binary
+                // string, and DuckDB takes no other type.
+                const auto& source = call->args(0).result_type();
+                if (source.id() != Resolved::VARCHAR ||
+                    source.collation_id() == my_charset_bin.number) {
+                    return b.refuse("substr of a binary string or a "
+                                    "non-string is unsupported");
+                }
                 return true;
             }
             if (name == "ascii" && function->argument_count() == 1) {

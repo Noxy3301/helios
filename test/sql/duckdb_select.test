@@ -1,0 +1,20 @@
+# SELECT through DuckDB returns what MySQL returns.
+CREATE TABLE t (id INT PRIMARY KEY, v INT, b VARBINARY(3));
+INSERT INTO t VALUES (1, 30, X'C3A958'), (2, 10, 'abc'), (3, 20, 'xyz');
+CREATE TABLE empty_t (id INT PRIMARY KEY);
+--let $t = t
+--source include/offload.inc
+--let $t = empty_t
+--source include/offload.inc
+SET use_secondary_engine = FORCED;
+
+# A constant in ORDER BY or GROUP BY is a value, not a column position.
+SELECT id, v, 2 AS x FROM t ORDER BY x, id LIMIT 1;
+SELECT DISTINCT v, 'c' AS x FROM t ORDER BY x, v;
+SELECT COUNT(*), 1 AS x FROM t GROUP BY x;
+SELECT COUNT(*), 1 AS x FROM empty_t GROUP BY x;
+
+# SUBSTR counts the bytes of a binary string and takes a number: row path only.
+SET use_secondary_engine = ON, secondary_engine_cost_threshold = 0;
+SELECT id, ASCII(SUBSTR(b, 2, 1)) FROM t ORDER BY id;
+SELECT id, SUBSTR(v, 1, 1) FROM t ORDER BY id;
