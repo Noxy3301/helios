@@ -5,6 +5,7 @@ private-stack helpers instead of stop_server.sh, which kills by command-line
 substring. The MRR case runs on the caller's stack.
 """
 import argparse
+import shutil
 import sys
 import tempfile
 
@@ -109,6 +110,7 @@ def test_channel_reopens_after_storage_restart(user, password):
         if started:
             hpk.stop_mysqld(port)
         hpk.stop_storage_server(server)
+        shutil.rmtree(work_dir, ignore_errors=True)
 
 
 def test_batch_mrr_rowid_sort(user, password):
