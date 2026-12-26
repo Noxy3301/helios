@@ -12,11 +12,11 @@
 // Consistency: the request runs against a read view with snapshot
 // epoch se (Database::OpenPaxView). A slot that holds an epoch image resolves
 // through it (the oldest image with epoch > se is the value the slot held at
-// se); every other slot is bulk-unpacked in place. Before each output chunk is
-// released, the preserve counter of every group that contributed in-place rows
-// to it is re-read; a counter that moved rewinds that group's rows of this
-// chunk and re-reads its slots one at a time from a fresh image copy. The
-// statement runs once. Writers never wait for a reader to finish.
+// se); every other slot is bulk-unpacked in place. An output chunk holds rows
+// of one group. Before it is released, the group's preserve counter is re-read;
+// a counter that moved drops the chunk and re-reads its slots one at a time
+// from a fresh image copy. The statement runs once. Writers never wait for a
+// reader to finish.
 
 #include "olap_executor.hh"
 
@@ -351,6 +351,42 @@ inline bool slot_imaged(const PaxLocalState& state, uint32_t slot) {
   constexpr uint32_t kWordBits = PaxGroup::kVisibilityWordBits;
   return state.has_images &&
          ((state.imaged[slot / kWordBits] >> (slot % kWordBits)) & 1u) != 0;
+}
+
+/**
+ * @brief Returns the image the claimed copy resolves `slot` through, or
+ * nullptr when the copy holds none and the slot is read in place.
+ */
+inline const pax::EpochImage* snapshot_image(const PaxLocalState& state,
+                                             uint32_t slot,
+                                             uint32_t snapshot_epoch) {
+  if (!slot_imaged(state, slot)) return nullptr;
+  return oldest_image_after_snapshot(state.images.find(slot)->second,
+                                     snapshot_epoch);
+}
+
+/**
+ * @brief Claims the table's next group for this thread unless it still holds
+ * one, and returns false when none is left.
+ */
+bool claim_group(PaxTableView& table_view, PaxGlobalState& global_state,
+                 PaxLocalState& local_state) {
+  if (local_state.group_ptr != nullptr) return true;
+  do {
+    const uint64_t next =
+        global_state.next_group.fetch_add(1, std::memory_order_relaxed);
+    if (next >= global_state.group_count) return false;
+    local_state.group_ptr =
+        pax::Group(table_view.table, static_cast<uint32_t>(next));
+  } while (local_state.group_ptr == nullptr);
+  local_state.current_slot = 0;
+  claim_group_images(local_state, local_state.group_ptr,
+                     table_view.snapshot_epoch);
+  table_view.groups_scanned.fetch_add(1, std::memory_order_relaxed);
+  if (local_state.has_images) {
+    table_view.groups_with_images.fetch_add(1, std::memory_order_relaxed);
+  }
+  return true;
 }
 
 // Width of a kDecimal64 column, matching its typing rule (precision <= 15);
@@ -857,6 +893,23 @@ void unpack_untyped_run(const PaxGroup::Layout& layout,
 }
 
 /**
+ * @brief Unpacks one column across `count` consecutive slots.
+ */
+void unpack_column_run(const PaxGroup::Layout& layout,
+                       const ColumnContext& column, uint32_t slot_start,
+                       uint32_t count, Vector& output_vector, idx_t out_base,
+                       std::vector<InvalidDate>* invalid_dates) {
+  if (column.type == FieldType::kUntyped) {
+    unpack_untyped_run(layout, column, slot_start, count, output_vector,
+                       out_base);
+  } else {
+    unpack_typed_run(column.type, layout, column.field, column.width,
+                     slot_start, count, output_vector, out_base,
+                     column.decimal_physical_type, invalid_dates);
+  }
+}
+
+/**
  * @brief Unpacks one slot's projected columns from the strip cells into
  * chunk row `out_row`.
  *
@@ -870,15 +923,9 @@ void emit_in_place_row(const PaxGroup& group,
                        std::vector<InvalidDate>* invalid_dates) {
   const PaxGroup::Layout& layout = group.layout();
   for (idx_t i = 0; i < scan_columns.size(); i++) {
-    const ColumnContext& column = scan_columns[i];
     FlatVector::SetNull(output.data[i], out_row, false);
-    if (column.type == FieldType::kUntyped) {
-      unpack_untyped_run(layout, column, slot, 1, output.data[i], out_row);
-    } else {
-      unpack_typed_run(column.type, layout, column.field, column.width, slot,
-                       1, output.data[i], out_row, column.decimal_physical_type,
-                       invalid_dates);
-    }
+    unpack_column_run(layout, scan_columns[i], slot, 1, output.data[i], out_row,
+                      invalid_dates);
   }
 }
 
@@ -956,256 +1003,203 @@ void emit_image_row(const std::string& old_row,
 }
 
 /**
- * @brief Scan worker: fills one output chunk from claimed PAX groups.
- *
- * @details Threads claim whole groups from the shared next_group counter.
- * Slots the claimed image copy marks emit their image for the snapshot epoch;
- * the rest unpack contiguous visible-slot runs column-at-a-time. The group's
- * preserve counter is re-read before the chunk is released, and a counter
- * that moved rewinds this call's rows of that group and re-reads its slots
- * one at a time (see the file header).
+ * @brief Describes the scanned columns, with the types of `chunk`'s vectors.
  */
-void pax_scan(ClientContext&, TableFunctionInput& data, DataChunk& output) {
-  const auto& bind_data = data.bind_data->Cast<PaxBindData>();
-  auto& global_state = data.global_state->Cast<PaxGlobalState>();
-  auto& local_state = data.local_state->Cast<PaxLocalState>();
-
-  PaxTableView& table_view = *bind_data.table;
-  PaxTable* table = table_view.table;
-  const uint32_t snapshot_epoch = table_view.snapshot_epoch;
-  // The chunk DuckDB hands in holds STANDARD_VECTOR_SIZE rows (2048 in the
-  // default build); the validation below runs once per chunk, before it is
-  // returned.
-  const idx_t max_rows = output.GetCapacity();
-  idx_t rows_emitted = 0;
-
+std::vector<ColumnContext> scan_columns_of(const PaxTableView& table_view,
+                                           const PaxGlobalState& global_state,
+                                           const DataChunk& chunk) {
   std::vector<ColumnContext> scan_columns(global_state.column_ids.size());
-  for (idx_t i = 0; i < global_state.column_ids.size(); i++) {
+  for (idx_t i = 0; i < scan_columns.size(); i++) {
     const column_t column = global_state.column_ids[i];
     const ColumnSpec& spec = table_view.columns[column];
     scan_columns[i].type = spec.type;
-    scan_columns[i].field = static_cast<size_t>(column) + 1;  // field 0 is null flags
+    scan_columns[i].field = static_cast<size_t>(column) + 1;
     scan_columns[i].width = spec.width;
     scan_columns[i].scale = spec.scale;
     scan_columns[i].null_byte = spec.null_byte;
     scan_columns[i].null_mask = spec.null_mask;
     scan_columns[i].decimal_physical_type =
         (spec.type == FieldType::kDecimal64)
-            ? output.data[i].GetType().InternalType()
+            ? chunk.data[i].GetType().InternalType()
             : PhysicalType::INVALID;
   }
+  return scan_columns;
+}
 
-  // The current group's in-place reads in this call: the slot they started at
-  // and the output row the group's rows begin at, which a chunk re-read
-  // rewinds to. A group carried over from an earlier call resumes at its
-  // cursor.
-  bool chunk_validation_pending = local_state.group_ptr != nullptr &&
-                                  local_state.current_slot < PaxGroup::kRows;
-  uint32_t entry_slot = local_state.current_slot;
-  idx_t entry_row = 0;
+/**
+ * @brief Fills a chunk with the claimed group's next rows, as of the snapshot
+ * epoch.
+ *
+ * @details The first pass resolves the slots the claimed image copy marks
+ * through their images and unpacks the others in place, column by column over
+ * runs of visible slots. A writer may have changed those cells meanwhile, and
+ * it moves the group's preserve counter before it does. A counter that moved
+ * drops the chunk, and a second pass reads the same slots one at a time,
+ * checking the counter after each.
+ */
+class ChunkReader {
+ public:
+  ChunkReader(PaxTableView& table_view, const PaxGlobalState& global_state,
+              PaxLocalState& local_state, DataChunk& chunk)
+      : table_view_(table_view),
+        local_state_(local_state),
+        chunk_(chunk),
+        scan_columns_(scan_columns_of(table_view, global_state, chunk)) {}
 
-  // In-place DATE cells of this group's rows in this chunk that name no
-  // calendar day, in output row order. The validation empties the list, either
-  // by dropping the rows its re-read replaces or by raising, so it is empty
-  // whenever no group is open.
-  std::vector<InvalidDate> invalid_dates;
-  // Forgets the records of output rows a rewind or a re-read overwrites.
-  auto drop_invalid_dates_from = [&](idx_t row) {
-    while (!invalid_dates.empty() && invalid_dates.back().row >= row) {
-      invalid_dates.pop_back();
+  /**
+   * @brief Reads up to a chunk of rows, releases the group once its slots are
+   * read, and returns the row count, which is 0 when no slot held a row.
+   */
+  idx_t read() {
+    const uint32_t first_slot = local_state_.current_slot;
+    read_slots();
+    if (preserve_landed()) {
+      table_view_.chunk_rereads.fetch_add(1, std::memory_order_relaxed);
+      reread_slots(first_slot, local_state_.current_slot);
     }
-  };
-
-  auto emit_image = [&](const pax::EpochImage& image) {
-    table_view.slots_from_images.fetch_add(1, std::memory_order_relaxed);
-    if (!image.was_visible) return;  // the slot held no row at se
-    emit_image_row(image.old_row, scan_columns, local_state.field_refs, output,
-                   rows_emitted);
-    rows_emitted++;
-  };
-
-  // Re-reads [from, to) of the claimed group against a fresh image copy,
-  // revalidating the counter per row, and stops when the chunk fills: the
-  // group stays claimed and the next call resumes at current_slot.
-  auto reread_slots = [&](uint32_t from, uint32_t to) {
-    PaxGroup* group = local_state.group_ptr;
-    claim_group_images(local_state, group, snapshot_epoch);
-    for (uint32_t slot = from; slot < to; slot++) {
-      if (rows_emitted >= max_rows) {
-        local_state.current_slot = slot;
-        return;
-      }
-      const auto images_it = local_state.images.find(slot);
-      if (images_it != local_state.images.end()) {
-        const pax::EpochImage* image =
-            oldest_image_after_snapshot(images_it->second, snapshot_epoch);
-        if (image != nullptr) {
-          emit_image(*image);
-          continue;
-        }
-      }
-      const bool visible_now = group->IsVisible(slot);
-      if (visible_now) {
-        emit_in_place_row(*group, scan_columns, slot, output, rows_emitted,
-                          &invalid_dates);
-      }
-      // The acquire fence orders the cell reads above before the closing
-      // sample; an acquire load alone leaves them free to sink past it.
-      std::atomic_thread_fence(std::memory_order_acquire);
-      const uint64_t count_now =
-          pax::PreserveCount(group_state(local_state, group));
-      if (count_now != local_state.count_at_claim) {
-        // A preserve landed after the copy; re-resolve this slot from a fresh
-        // lookup, then refresh the copy for the slots after it.
-        const auto fresh = pax::SlotImages(local_state.image_state, slot);
-        const pax::EpochImage* late =
-            oldest_image_after_snapshot(fresh, snapshot_epoch);
-        local_state.count_at_claim = count_now;
-        copy_group_images(local_state, snapshot_epoch);
-        if (late != nullptr) {
-          drop_invalid_dates_from(rows_emitted);
-          // A slot with no row at the snapshot leaves the row the in-place
-          // read wrote behind, and its NULL bits must not reach the next row.
-          for (idx_t column = 0; column < scan_columns.size(); column++) {
-            FlatVector::SetNull(output.data[column], rows_emitted, false);
-          }
-          emit_image(*late);
-          continue;
-        }
-      }
-      if (visible_now) rows_emitted++;
+    // The rows left are validated, so a DATE recorded here is a stored value
+    // that names no calendar day.
+    if (!invalid_dates_.empty()) raise_invalid_date(invalid_dates_.front());
+    if (local_state_.current_slot >= PaxGroup::kRows) {
+      local_state_.group_ptr = nullptr;
     }
-    local_state.current_slot = to;
-  };
+    return rows_;
+  }
 
-  // A preserve bumps the counter before the writer's first strip mutation, so
-  // an unchanged counter means no in-place row of this group was read torn.
-  // The validation runs before the chunk reaches DuckDB, which cannot give
-  // one back.
-  auto validate_chunk = [&]() {
-    if (!chunk_validation_pending) return;
-    chunk_validation_pending = false;
-    PaxGroup* group = local_state.group_ptr;
-    const uint32_t read_through = local_state.current_slot;
-    // The acquire fence orders this call's cell reads before the closing
-    // sample; an acquire load alone leaves them free to sink past it.
-    std::atomic_thread_fence(std::memory_order_acquire);
-    if (pax::PreserveCount(group_state(local_state, group)) ==
-        local_state.count_at_claim) {
-      // The counter held, so every cell read of this group in this call is
-      // what the group stores, an unconvertible DATE among them.
-      if (!invalid_dates.empty()) raise_invalid_date(invalid_dates.front());
+ private:
+  // Empties the chunk. It also clears the NULL bits, which the bulk unpack of
+  // a run sets but never clears.
+  void reset() {
+    chunk_.Reset();
+    rows_ = 0;
+    invalid_dates_.clear();
+  }
+
+  void read_slots() {
+    reset();
+    const PaxGroup& group = *local_state_.group_ptr;
+    uint32_t& slot = local_state_.current_slot;
+    while (rows_ < chunk_.GetCapacity() && slot < PaxGroup::kRows) {
+      if (const pax::EpochImage* image = snapshot_image(
+              local_state_, slot, table_view_.snapshot_epoch)) {
+        emit_image(*image);
+        slot++;
+      } else if (!group.IsVisible(slot)) {
+        slot++;
+      } else {
+        const uint32_t length = in_place_run_length(group, slot);
+        for (idx_t i = 0; i < scan_columns_.size(); i++) {
+          unpack_column_run(group.layout(), scan_columns_[i], slot, length,
+                            chunk_.data[i], rows_, &invalid_dates_);
+        }
+        rows_ += length;
+        slot += length;
+      }
+    }
+  }
+
+  // Counts the consecutive slots from the visible `slot` on that are read in
+  // place and fit the chunk.
+  uint32_t in_place_run_length(const PaxGroup& group, uint32_t slot) const {
+    const uint32_t limit = std::min<uint32_t>(
+        PaxGroup::kRows - slot,
+        static_cast<uint32_t>(chunk_.GetCapacity() - rows_));
+    if (!local_state_.has_images) return group.visible_length(slot, limit);
+    uint32_t length = 1;
+    while (length < limit && !slot_imaged(local_state_, slot + length) &&
+           group.IsVisible(slot + length)) {
+      length++;
+    }
+    return length;
+  }
+
+  // Reads the slots [from, to) again into an emptied chunk. A slot deleted
+  // since the first pass's image copy adds a row, so the chunk can fill before
+  // `to`; the next call then resumes at current_slot.
+  void reread_slots(uint32_t from, uint32_t to) {
+    reset();
+    claim_images();
+    uint32_t& slot = local_state_.current_slot;
+    for (slot = from; slot < to && rows_ < chunk_.GetCapacity(); slot++) {
+      reread_slot(slot);
+    }
+  }
+
+  void reread_slot(uint32_t slot) {
+    const uint32_t snapshot_epoch = table_view_.snapshot_epoch;
+    if (const pax::EpochImage* image =
+            snapshot_image(local_state_, slot, snapshot_epoch)) {
+      emit_image(*image);
       return;
     }
-    table_view.chunk_rereads.fetch_add(1, std::memory_order_relaxed);
-    const idx_t high_water = rows_emitted;
-    rows_emitted = entry_row;
-    drop_invalid_dates_from(rows_emitted);
-    reread_slots(entry_slot, read_through);
-    // A re-read resolves each slot against its own counter sample, so a record
-    // it leaves behind is a stored value.
-    if (!invalid_dates.empty()) raise_invalid_date(invalid_dates.front());
-    // The rows the re-read abandons keep the validity bits the rewound pass
-    // wrote, and the bulk run that fills those rows next writes cells only,
-    // so their columns are marked valid again.
-    for (idx_t column = 0; column < scan_columns.size(); column++) {
-      for (idx_t row = rows_emitted; row < high_water; row++) {
-        FlatVector::SetNull(output.data[column], row, false);
+    const size_t invalid_dates_before = invalid_dates_.size();
+    const bool visible = local_state_.group_ptr->IsVisible(slot);
+    if (visible) {
+      emit_in_place_row(*local_state_.group_ptr, scan_columns_, slot, chunk_,
+                        rows_, &invalid_dates_);
+    }
+    if (preserve_landed()) {
+      claim_images();
+      if (const pax::EpochImage* image =
+              snapshot_image(local_state_, slot, snapshot_epoch)) {
+        // The image replaces the row read in place, which may be torn.
+        invalid_dates_.resize(invalid_dates_before);
+        emit_image(*image);
+        return;
       }
     }
-    // The re-read's fresh copy and counter are the baseline any further
-    // in-place read of this group in this call is validated against.
-    chunk_validation_pending = local_state.current_slot < PaxGroup::kRows;
-    entry_slot = local_state.current_slot;
-    entry_row = rows_emitted;
-  };
-
-  // An empty chunk ends this thread's scan, and a re-read can empty one, so a
-  // call that has groups left to claim claims them rather than returning
-  // cardinality 0.
-  bool groups_exhausted = false;
-  for (;;) {
-    while (rows_emitted < max_rows) {
-      if (local_state.group_ptr != nullptr &&
-          local_state.current_slot >= PaxGroup::kRows) {
-        validate_chunk();
-        // A re-read that fills the chunk leaves the group unfinished.
-        if (local_state.current_slot < PaxGroup::kRows) continue;
-        local_state.group_ptr = nullptr;
-        // A re-read can fill the chunk on the group's last slot.
-        if (rows_emitted >= max_rows) break;
-      }
-      if (local_state.group_ptr == nullptr) {
-        const uint64_t next =
-            global_state.next_group.fetch_add(1, std::memory_order_relaxed);
-        if (next >= global_state.group_count) {
-          groups_exhausted = true;
-          break;
-        }
-        local_state.group_ptr = pax::Group(table, static_cast<uint32_t>(next));
-        local_state.current_slot = 0;
-        if (local_state.group_ptr == nullptr) continue;
-        table_view.groups_scanned.fetch_add(1, std::memory_order_relaxed);
-        claim_group_images(local_state, local_state.group_ptr, snapshot_epoch);
-        if (local_state.has_images) {
-          table_view.groups_with_images.fetch_add(1, std::memory_order_relaxed);
-        }
-        chunk_validation_pending = true;
-        entry_slot = 0;
-        entry_row = rows_emitted;
-      }
-
-      PaxGroup* group = local_state.group_ptr;
-      const uint32_t slot = local_state.current_slot;
-
-      if (slot_imaged(local_state, slot)) {
-        local_state.current_slot = slot + 1;
-        emit_image(*oldest_image_after_snapshot(
-            local_state.images.find(slot)->second, snapshot_epoch));
-        continue;
-      }
-
-      if (!group->IsVisible(slot)) {
-        local_state.current_slot = slot + 1;
-        continue;
-      }
-      const uint32_t max_run_length =
-          std::min<uint32_t>(PaxGroup::kRows - slot,
-                             static_cast<uint32_t>(max_rows - rows_emitted));
-      uint32_t run_length = 1;
-      if (!local_state.has_images) {
-        run_length = group->visible_length(slot, max_run_length);
-      } else {
-        while (run_length < max_run_length &&
-               !slot_imaged(local_state, slot + run_length) &&
-               group->IsVisible(slot + run_length)) {
-          run_length++;
-        }
-      }
-
-      const PaxGroup::Layout& layout = group->layout();
-      for (idx_t i = 0; i < scan_columns.size(); i++) {
-        const ColumnContext& column = scan_columns[i];
-        if (column.type == FieldType::kUntyped) {
-          unpack_untyped_run(layout, column, slot, run_length, output.data[i],
-                             rows_emitted);
-        } else {
-          unpack_typed_run(column.type, layout, column.field, column.width,
-                           slot, run_length, output.data[i], rows_emitted,
-                           column.decimal_physical_type, &invalid_dates);
-        }
-      }
-
-      rows_emitted += run_length;
-      local_state.current_slot = slot + run_length;
-    }
-
-    validate_chunk();
-    if (rows_emitted > 0 || groups_exhausted) break;
+    if (visible) rows_++;
   }
-  // Past this line the chunk is DuckDB's; every group that fed it is
-  // validated.
-  output.SetCardinality(rows_emitted);
+
+  void emit_image(const pax::EpochImage& image) {
+    table_view_.slots_from_images.fetch_add(1, std::memory_order_relaxed);
+    if (!image.was_visible) return;  // the slot held no row at se
+    emit_image_row(image.old_row, scan_columns_, local_state_.field_refs,
+                   chunk_, rows_);
+    rows_++;
+  }
+
+  void claim_images() {
+    claim_group_images(local_state_, local_state_.group_ptr,
+                       table_view_.snapshot_epoch);
+  }
+
+  // Returns whether the group's preserve counter moved since the image claim
+  // sampled it. While it has not, no row read in place is torn.
+  bool preserve_landed() {
+    // The acquire fence orders the cell reads before the counter sample; an
+    // acquire load alone leaves them free to sink past it.
+    std::atomic_thread_fence(std::memory_order_acquire);
+    return pax::PreserveCount(group_state(
+               local_state_, local_state_.group_ptr)) !=
+           local_state_.count_at_claim;
+  }
+
+  PaxTableView& table_view_;
+  PaxLocalState& local_state_;
+  DataChunk& chunk_;
+  const std::vector<ColumnContext> scan_columns_;
+  idx_t rows_ = 0;
+  // In-place DATE cells of the chunk's rows that name no calendar day.
+  std::vector<InvalidDate> invalid_dates_;
+};
+
+/**
+ * @brief Scan worker: fills one output chunk from this thread's claimed group.
+ */
+void pax_scan(ClientContext&, TableFunctionInput& data, DataChunk& output) {
+  PaxTableView& table_view = *data.bind_data->Cast<PaxBindData>().table;
+  auto& global_state = data.global_state->Cast<PaxGlobalState>();
+  auto& local_state = data.local_state->Cast<PaxLocalState>();
+
+  // An empty chunk ends this thread's scan, so slots without a row are passed
+  // over until a row or the end of the table.
+  ChunkReader reader(table_view, global_state, local_state, output);
+  idx_t rows = 0;
+  while (rows == 0 && claim_group(table_view, global_state, local_state)) {
+    rows = reader.read();
+  }
+  output.SetCardinality(rows);
 }
 
 // Prints entry `at` of a DECIMAL vector, whose width decides how it is stored.
