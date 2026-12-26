@@ -25,15 +25,25 @@ def restart_services():
   for entry in (os.scandir("helios_data") if os.path.isdir("helios_data") else []):
     shutil.rmtree(entry.path, ignore_errors=True) if entry.is_dir(follow_symlinks=False) else os.unlink(entry.path)
   time.sleep(1)
-  os.system(f"./scripts/start_server.sh {QUIET}")
+  if os.system(f"./scripts/start_server.sh {QUIET}") != 0:
+    print("Error: start_server.sh failed", file=sys.stderr)
+    return False
   time.sleep(2)
-  os.system(f"./scripts/start_mysql.sh --mysqld-port {MYSQLD_PORT} --server-host {SERVER_HOST} --server-port {SERVER_PORT} {QUIET}")
+  if os.system(f"./scripts/start_mysql.sh --mysqld-port {MYSQLD_PORT} "
+               f"--server-host {SERVER_HOST} --server-port {SERVER_PORT} {QUIET}") != 0:
+    print("Error: start_mysql.sh failed", file=sys.stderr)
+    return False
+  return True
 
 def run_tests(test_files):
-  os.system(f"./scripts/build_partial.sh {QUIET}")
+  if os.system(f"./scripts/build_partial.sh {QUIET}") != 0:
+    print("Error: build_partial.sh failed", file=sys.stderr)
+    return 1
   exit_value = 0
   for f in test_files:
-    restart_services()
+    if not restart_services():
+      exit_value = 1
+      break
     # TPC-C tests take --host/--port; the core tests connect from the env.
     if "/tpc-c/" in f:
       ret = os.system(f"python3 {f} --host {SERVER_HOST} --port {MYSQLD_PORT}")
@@ -62,7 +72,7 @@ def main():
       elif os.path.exists(os.path.join("test/pytest/tpc-c", f"{test}.py")):
         test_files.append(os.path.join("test/pytest/tpc-c", f"{test}.py"))
       else:
-        print(f"Warning: Test file not found: {test}")
+        sys.exit(f"Error: Test file not found: {test}")
   else:
     test_files = glob.glob(os.path.join("test/pytest", "**", "*.py"), recursive=True)
     # utils/ holds fixtures, not tests.
