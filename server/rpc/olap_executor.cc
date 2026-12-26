@@ -1624,7 +1624,9 @@ void execute_duckdb_query(
 
     ensure_duckdb_scan_registered();
     Connection connection(global_runtime());
-    auto built = BuildSelectStatement(request, handles);
+    std::vector<const PaxTable*> stores;
+    for (const PaxTableView& view : table_views) stores.push_back(view.table);
+    auto built = BuildSelectStatement(request, handles, stores);
     if (!built.statement) {
       response->set_ok(false);
       response->set_error(built.error);
