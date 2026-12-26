@@ -414,20 +414,25 @@ bool Transaction::Prepare(IndexRecord &item, WriteEntry &entry,
   if (index.constraint != IndexConstraint::kUnique) return true;
   const auto &unique = static_cast<UniqueRecord &>(item);
   if (unique.IsLive()) index.primary_key = unique.primary_key();
+  // Keep only the deltas that change the key: the log holds no others.
+  size_t kept = 0;
   for (const auto &delta : index.deltas) {
+    const bool held = index.primary_key == delta.primary_key;
     if (delta.op == wal::SecondaryIndexOp::kDelete) {
-      if (index.primary_key == delta.primary_key) index.primary_key.reset();
-      continue;
+      if (!held) continue;
+      index.primary_key.reset();
+    } else {
+      if (held) continue;
+      if (index.primary_key) {
+        reason = std::string(kDuplicateSecondaryKeyAbortPrefix) +
+                 "exists_after_lock";
+        return false;
+      }
+      index.primary_key = delta.primary_key;
     }
-    // A UNIQUE key holds one primary key; adding that same key again is not
-    // a second one.
-    if (index.primary_key && *index.primary_key != delta.primary_key) {
-      reason =
-          std::string(kDuplicateSecondaryKeyAbortPrefix) + "exists_after_lock";
-      return false;
-    }
-    index.primary_key = delta.primary_key;
+    index.deltas[kept++] = delta;
   }
+  index.deltas.resize(kept);
   return true;
 }
 
@@ -651,7 +656,7 @@ void Transaction::AppendLog(msgpack::packer<wal::PackedLogRecord> &pk,
     return;
   }
 
-  // Preserve all changes in order, including repeated primary keys.
+  // Log the deltas Prepare kept, in order.
   const auto &index = std::get<IndexUpdate>(entry.update);
   for (const auto &delta : index.deltas) {
     pack_write(pk, entry.key, {}, published, table_id, index.index_id, delta.op,

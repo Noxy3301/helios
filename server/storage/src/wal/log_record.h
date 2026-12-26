@@ -29,8 +29,8 @@ enum class SecondaryIndexOp : uint8_t {
 /**
  * @brief An epoch-tagged group of writes, as it is persisted.
  *
- * @details The logger emits one per committed transaction whose write set is
- * non-empty, tagged with its commit epoch.
+ * @details A commit emits one when it has writes to log, tagged with its
+ * commit epoch.
  *
  * @note Lives at namespace scope rather than inside Logger so that
  * persistence code can name it without depending on the logger interface.

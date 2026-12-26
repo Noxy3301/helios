@@ -29,6 +29,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <map>
 #include <memory>
 #include <msgpack.hpp>
 #include <set>
@@ -97,6 +98,36 @@ SecondaryLogStats GetSecondaryIndexLogStatsForLatestEpoch(
   }
 
   return stats;
+}
+
+// The secondary deltas the log holds for `key`, one list per commit in TID
+// order, each "+pk" for an insert and "-pk" for a detach.
+std::vector<std::vector<std::string>> LoggedDeltas(
+    const helios::storage::Config &conf, const std::string &key) {
+  helios::storage::wal::Wal wal(conf.work_dir,
+                                helios::storage::wal::WalIo::Posix(),
+                                conf.wal_segment_bytes);
+  std::map<uint64_t, std::vector<std::string>> commits;
+  const auto scan =
+      wal.Scan(0, [&](const helios::storage::wal::LogRecords &batch) {
+        for (const auto &record : batch) {
+          for (const auto &write : record.writes) {
+            if (write.key != key ||
+                write.secondary_op ==
+                    helios::storage::wal::SecondaryIndexOp::kNone) {
+              continue;
+            }
+            const bool insert = write.secondary_op ==
+                                helios::storage::wal::SecondaryIndexOp::kInsert;
+            commits[write.transaction_id.obj >> 3].push_back(
+                (insert ? "+" : "-") + write.secondary_primary_key);
+          }
+        }
+      });
+  EXPECT_EQ(scan.status, helios::storage::wal::WalScanResult::Status::kOk);
+  std::vector<std::vector<std::string>> out;
+  for (auto &[tid, deltas] : commits) out.push_back(std::move(deltas));
+  return out;
 }
 
 std::string MakeFixedPrimaryKey(size_t index) {
@@ -223,6 +254,41 @@ TEST_F(SecondaryIndexLoggingTest, RecoveryKeepsLastSecondaryDeltaWithSameTid) {
             TestHelper::ReadIndex(*db_, "users", "idx", "drop"));
   EXPECT_EQ(std::vector<std::string>({"a"}),
             TestHelper::ReadIndex(*db_, "users", "idx", "keep"));
+}
+
+TEST_F(SecondaryIndexLoggingTest, UniqueLogsOnlyDeltasThatChangeTheEntry) {
+  ASSERT_TRUE(db_->CreateSecondaryIndex(
+      "users", "u", helios::storage::IndexConstraint::kUnique));
+  ASSERT_TRUE(
+      TestHelper::CommitWrites(*db_, {{"users", "A", "a"}, {"users", "B", "b"}},
+                               {{"users", "u", "k", "A"}}));
+  ASSERT_TRUE(
+      TestHelper::CommitWrites(*db_, {}, {{"users", "u", "k", "A", true}}));
+  ASSERT_TRUE(TestHelper::CommitWrites(*db_, {}, {{"users", "u", "k", "B"}}));
+  ASSERT_TRUE(
+      TestHelper::CommitWrites(*db_, {}, {{"users", "u", "k", "A", true}}));
+  // Within one commit: a repeated insert, a detach of a key not held, a
+  // detach and insert pair, and an insert of the held key before its detach.
+  ASSERT_TRUE(TestHelper::CommitWrites(
+      *db_, {}, {{"users", "u", "p", "A"}, {"users", "u", "p", "A"}}));
+  ASSERT_TRUE(TestHelper::CommitWrites(*db_, {},
+                                       {{"users", "u", "p", "X", true},
+                                        {"users", "u", "p", "A", true},
+                                        {"users", "u", "p", "B"}}));
+  ASSERT_TRUE(TestHelper::CommitWrites(*db_, {},
+                                       {{"users", "u", "p", "B"},
+                                        {"users", "u", "p", "B", true},
+                                        {"users", "u", "p", "B", true}}));
+  db_.reset();
+
+  using Deltas = std::vector<std::vector<std::string>>;
+  EXPECT_EQ((Deltas{{"+A"}, {"-A"}, {"+B"}}), LoggedDeltas(config_, "k"));
+  EXPECT_EQ((Deltas{{"+A"}, {"-A", "+B"}, {"-B"}}), LoggedDeltas(config_, "p"));
+
+  db_ = std::make_unique<helios::storage::Database>(config_);
+  EXPECT_EQ(std::vector<std::string>({"B"}),
+            TestHelper::ReadIndex(*db_, "users", "u", "k"));
+  EXPECT_TRUE(TestHelper::ReadIndex(*db_, "users", "u", "p").empty());
 }
 
 // The operation tells a delta from a full list, not the length of the primary

@@ -438,8 +438,8 @@ bool EpochScanCheckpoint::CapturePrimaryRow(std::string_view key,
  *
  * A non-unique record above the start epoch is skipped as a row is: its last
  * logged delta decides it. A live UNIQUE one is taken at any epoch, since a
- * commit whose only change to it removes a primary key it does not hold
- * republishes it and logs only that removal.
+ * commit whose deltas are all no-ops republishes it without logging a
+ * delta.
  *
  * @return False when no stable version was seen, so the caller retries the key.
  */
