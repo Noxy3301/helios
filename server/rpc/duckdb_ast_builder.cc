@@ -28,11 +28,13 @@
 #include "duckdb/parser/tableref/joinref.hpp"
 #include "duckdb/parser/tableref/subqueryref.hpp"
 #include "duckdb/parser/tableref/table_function_ref.hpp"
+#include "helios/pax.h"
 
 namespace olap {
 namespace {
 
 namespace pb = Helios::Protocol;
+namespace pax = helios::storage::pax;
 using Resolved = pb::TxExecuteDuckdbQuery;
 using duckdb::ExpressionType;
 using duckdb::LogicalType;
@@ -61,6 +63,7 @@ bool CollationIsAiCi(uint32_t id) { return id == 255; }
 struct Builder {
     const Resolved::Request& request;
     const std::vector<uintptr_t>& handles;
+    const std::vector<const pax::PaxTable*>& stores;
     std::string error;
     // relation_id -> shape. Base tables carry their descriptor so a column
     // reference can compare the scan's physical type against the declared
@@ -68,12 +71,16 @@ struct Builder {
     struct RelationInfo {
         size_t column_count = 0;
         const pb::TxExecuteDuckdbQuery::TableDesc* desc = nullptr;
+        uint32_t table_desc_index = 0;
     };
     std::unordered_map<uint32_t, RelationInfo> relations;
     std::set<uint32_t> used_table_descs;
     // The next BuildExpr call's result only decides whether a row survives,
     // where NULL and FALSE both drop it.
     bool filter_context = false;
+    // Inside an aggregate's argument, whose built form no group key has to
+    // match.
+    bool aggregate_argument = false;
 
     bool Refuse(const std::string& why) {
         if (error.empty()) error = why;
@@ -249,6 +256,20 @@ unique_ptr<ParsedExpression> CollateKey(Builder& b,
     return nullptr;
 }
 
+// The descriptor of the base table column `expr` names, or nullptr when
+// `expr` names no such column.
+const Resolved::ColumnDesc* base_column(const Builder& b,
+                                        const Resolved::Expr& expr) {
+    if (!expr.has_column()) return nullptr;
+    const auto found = b.relations.find(expr.column().relation_id());
+    const uint32_t ordinal = expr.column().column_ordinal();
+    if (found == b.relations.end() || found->second.desc == nullptr ||
+        ordinal >= found->second.column_count) {
+        return nullptr;
+    }
+    return &found->second.desc->columns(static_cast<int>(ordinal));
+}
+
 // Wraps `child` in a cast to `type` unless the wire says the child already
 // has that exact type.
 unique_ptr<ParsedExpression> CastTo(Builder& b, const Resolved::Expr& child,
@@ -270,6 +291,184 @@ unique_ptr<ParsedExpression> CastTo(Builder& b, const Resolved::Expr& child,
                                                   std::move(built));
     }
     return make_uniq<duckdb::CastExpression>(target, std::move(built));
+}
+
+// Bounds on an exact expression's values, scaled by 10^scale.
+struct ScaledRange {
+    __int128 low;
+    __int128 high;
+    uint32_t scale;
+};
+
+constexpr __int128 kPow18 = 1000000000000000000LL;
+
+bool fits_18_digits(const ScaledRange& range) {
+    return range.low > -kPow18 && range.high < kPow18;
+}
+
+void raise_scale(ScaledRange* range, uint32_t scale) {
+    for (; range->scale < scale; range->scale++) {
+        range->low *= 10;
+        range->high *= 10;
+    }
+}
+
+bool expr_range(const Builder& b, const Resolved::Expr& expr, ScaledRange* out);
+
+bool literal_range(const Resolved::Literal& literal, ScaledRange* out) {
+    if (literal.value_case() == Resolved::Literal::kIntValue) {
+        *out = {literal.int_value(), literal.int_value(), 0};
+        return true;
+    }
+    if (literal.value_case() == Resolved::Literal::kDecimalValue) {
+        const auto& decimal = literal.decimal_value();
+        *out = {decimal.unscaled(), decimal.unscaled(), decimal.scale()};
+        return true;
+    }
+    return false;
+}
+
+// The range PAX recorded for a DECIMAL or integer base table column.
+bool column_range(const Builder& b, const Resolved::Expr& expr,
+                  ScaledRange* out) {
+    const auto* column = base_column(b, expr);
+    if (column == nullptr) return false;
+    const auto& type = expr.result_type();
+    if (type.id() != Resolved::DECIMAL && type.id() != Resolved::INT64) {
+        return false;
+    }
+    const uint32_t scale = type.id() == Resolved::DECIMAL ? type.scale() : 0;
+    if (static_cast<uint32_t>(column->pax_scale()) != scale) return false;
+    const auto& relation = b.relations.at(expr.column().relation_id());
+    int64_t low, high;
+    // PAX field 0 is the null flags.
+    if (!pax::ColumnRange(b.stores[relation.table_desc_index],
+                          expr.column().column_ordinal() + 1, &low, &high)) {
+        return false;
+    }
+    *out = {low, high, scale};
+    return true;
+}
+
+bool arithmetic_range(const Builder& b, const Resolved::Arithmetic& arith,
+                      ScaledRange* out) {
+    ScaledRange l, r;
+    if (!expr_range(b, arith.left(), &l) || !expr_range(b, arith.right(), &r)) {
+        return false;
+    }
+    if (arith.op() == Resolved::Arithmetic::MUL) {
+        const auto [low, high] =
+            std::minmax({l.low * r.low, l.low * r.high, l.high * r.low,
+                         l.high * r.high});
+        *out = {low, high, l.scale + r.scale};
+    } else if (arith.op() == Resolved::Arithmetic::ADD ||
+               arith.op() == Resolved::Arithmetic::SUB) {
+        // DuckDB brings both operands to the larger scale first.
+        raise_scale(&l, r.scale);
+        raise_scale(&r, l.scale);
+        if (!fits_18_digits(l) || !fits_18_digits(r)) return false;
+        const bool add = arith.op() == Resolved::Arithmetic::ADD;
+        *out = {l.low + (add ? r.low : -r.high),
+                l.high + (add ? r.high : -r.low), l.scale};
+    } else {
+        return false;
+    }
+    return arith.result_as().id() == Resolved::DECIMAL &&
+           arith.result_as().scale() == out->scale;
+}
+
+// Bounds an expression made only of base table columns, exact literals and
+// decimal + - *. Returns true only when no value in it, final or intermediate,
+// can need more than 18 digits, so DuckDB's 18-digit overflow checks cannot
+// fire. The scale limit keeps raise_scale within __int128.
+bool expr_range(const Builder& b, const Resolved::Expr& expr,
+                ScaledRange* out) {
+    const bool bounded =
+        expr.has_literal()      ? literal_range(expr.literal(), out)
+        : expr.has_column()     ? column_range(b, expr, out)
+        : expr.has_arithmetic() ? arithmetic_range(b, expr.arithmetic(), out)
+                                : false;
+    return bounded && out->scale < 18 && fits_18_digits(*out);
+}
+
+const char* arithmetic_name(Resolved::Arithmetic::Op op) {
+    switch (op) {
+        case Resolved::Arithmetic::ADD:
+            return "+";
+        case Resolved::Arithmetic::SUB:
+            return "-";
+        case Resolved::Arithmetic::MUL:
+            return "*";
+        case Resolved::Arithmetic::DIV:
+            return "/";
+        case Resolved::Arithmetic::MOD:
+            return "%";
+        default:
+            return nullptr;
+    }
+}
+
+// Builds an expression expr_range accepted. Its nodes keep the types DuckDB
+// gives them, because a cast to MySQL's wider type can move the operation above
+// to 128 bits.
+unique_ptr<ParsedExpression> build_proven(Builder& b,
+                                          const Resolved::Expr& expr) {
+    if (expr.has_arithmetic()) {
+        const auto& arith = expr.arithmetic();
+        duckdb::vector<unique_ptr<ParsedExpression>> operands;
+        operands.push_back(build_proven(b, arith.left()));
+        operands.push_back(build_proven(b, arith.right()));
+        if (operands[0] == nullptr || operands[1] == nullptr) return nullptr;
+        return make_uniq<duckdb::FunctionExpression>(
+            arithmetic_name(arith.op()), std::move(operands));
+    }
+    if (expr.has_literal() &&
+        expr.literal().value_case() == Resolved::Literal::kIntValue) {
+        // As a BIGINT the literal would widen the decimal beside it to 128
+        // bits, so it takes the narrowest DECIMAL.
+        const int64_t value = expr.literal().int_value();
+        uint8_t width = 1;
+        for (int64_t rest = value / 10; rest != 0; rest /= 10) width++;
+        return make_uniq<duckdb::ConstantExpression>(
+            Value::DECIMAL(value, width, 0));
+    }
+    return BuildExpr(b, expr);
+}
+
+// Whether DuckDB holds the expression's value exactly at the wire scale: a
+// literal, a base table column, or an arithmetic result. A derived column can
+// hold an AVG as DOUBLE under a DECIMAL wire type.
+bool holds_exact_type(const Builder& b, const Resolved::Expr& expr) {
+    const auto id = expr.result_type().id();
+    if (id != Resolved::DECIMAL && id != Resolved::INT64) return false;
+    if (expr.has_column()) return base_column(b, expr) != nullptr;
+    return expr.has_literal() || expr.has_arithmetic();
+}
+
+// DuckDB caps + and - of two operands of at most 18 digits at 18 digits, and
+// * too when its result scale is below 18, and raises past the cap. Casts the
+// left operand of a decimal + - * to at least 19 digits, which lifts the cap.
+unique_ptr<ParsedExpression> lift_digit_cap(const Builder& b,
+                                            const Resolved::Arithmetic& arith,
+                                            unique_ptr<ParsedExpression> left) {
+    if (arith.result_as().id() != Resolved::DECIMAL ||
+        arith.op() == Resolved::Arithmetic::DIV ||
+        arith.op() == Resolved::Arithmetic::MOD ||
+        !holds_exact_type(b, arith.left()) ||
+        !holds_exact_type(b, arith.right())) {
+        return left;
+    }
+    const auto& type = arith.left().result_type();
+    uint32_t precision = 19;
+    uint32_t scale = 0;
+    if (type.id() == Resolved::DECIMAL) {
+        precision = std::max(precision, type.precision());
+        scale = type.scale();
+    }
+    return make_uniq<duckdb::CastExpression>(
+        LogicalType::DECIMAL(static_cast<uint8_t>(precision),
+                             static_cast<uint8_t>(scale)),
+        std::move(left));
 }
 
 ExpressionType ComparisonOp(Builder& b, Resolved::Comparison::Op op) {
@@ -330,6 +529,21 @@ unique_ptr<ParsedExpression> BuildFunction(Builder& b,
     }
 }
 
+unique_ptr<ParsedExpression> build_aggregate_argument(
+    Builder& b, const Resolved::Aggregate& agg) {
+    // SUM returns DECIMAL(38) for any decimal argument, so a proven one needs
+    // no cast to MySQL's type.
+    ScaledRange range;
+    if (agg.fn() == Resolved::Aggregate::SUM && agg.arg().has_arithmetic() &&
+        expr_range(b, agg.arg(), &range)) {
+        return build_proven(b, agg.arg());
+    }
+    b.aggregate_argument = true;
+    auto built = BuildExpr(b, agg.arg());
+    b.aggregate_argument = false;
+    return built;
+}
+
 unique_ptr<ParsedExpression> BuildAggregate(Builder& b,
                                             const Resolved::Expr& expr) {
     const auto& agg = expr.aggregate();
@@ -368,7 +582,7 @@ unique_ptr<ParsedExpression> BuildAggregate(Builder& b,
             b.Refuse("aggregate without argument");
             return nullptr;
         }
-        auto built = BuildExpr(b, agg.arg());
+        auto built = build_aggregate_argument(b, agg);
         if (built == nullptr) return nullptr;
         const auto& arg_type = agg.arg().result_type();
         if (arg_type.id() == Resolved::VARCHAR &&
@@ -413,7 +627,10 @@ unique_ptr<ParsedExpression> BuildAggregate(Builder& b,
 unique_ptr<ParsedExpression> BuildSubquery(Builder& b,
                                            const Resolved::Expr& expr) {
     const auto& sub = expr.subquery();
+    const bool aggregate_argument = b.aggregate_argument;
+    b.aggregate_argument = false;
     auto statement = BuildBlock(b, sub.query());
+    b.aggregate_argument = aggregate_argument;
     if (statement == nullptr) return nullptr;
     auto node = make_uniq<duckdb::SubqueryExpression>();
     node->subquery = std::move(statement);
@@ -455,6 +672,72 @@ unique_ptr<ParsedExpression> BuildSubquery(Builder& b,
             ExpressionType::OPERATOR_NOT, std::move(node));
     }
     return node;
+}
+
+unique_ptr<ParsedExpression> build_arithmetic(Builder& b,
+                                              const Resolved::Expr& expr) {
+    const auto& arith = expr.arithmetic();
+    const char* name = arithmetic_name(arith.op());
+    if (name == nullptr) {
+        b.Refuse("unknown arithmetic operator");
+        return nullptr;
+    }
+    ScaledRange range;
+    if (b.aggregate_argument && expr_range(b, expr, &range)) {
+        LogicalType target;
+        if (!ResolveType(b, arith.result_as(), &target)) return nullptr;
+        auto built = build_proven(b, expr);
+        if (built == nullptr) return nullptr;
+        return make_uniq<duckdb::CastExpression>(target, std::move(built));
+    }
+    auto left = BuildExpr(b, arith.left());
+    if (left == nullptr) return nullptr;
+    auto right = BuildExpr(b, arith.right());
+    if (right == nullptr) return nullptr;
+    left = lift_digit_cap(b, arith, std::move(left));
+    if (arith.result_as().id() == Resolved::DOUBLE) {
+        left = CastTo(b, arith.left(), arith.result_as(), std::move(left));
+        right = CastTo(b, arith.right(), arith.result_as(), std::move(right));
+        if (left == nullptr || right == nullptr) return nullptr;
+    }
+    duckdb::vector<unique_ptr<ParsedExpression>> children;
+    children.push_back(std::move(left));
+    children.push_back(std::move(right));
+    // MySQL's x/0 and x%0 are NULL; DuckDB's "/" divides through and
+    // its DOUBLE "%" gives NaN. NULLIF makes the divisor NULL.
+    // DuckDB runs "/" through DOUBLE, so quotients lose exactness
+    // past 2^53; the profile's monetary values stay well below.
+    if (arith.op() == Resolved::Arithmetic::DIV ||
+        arith.op() == Resolved::Arithmetic::MOD) {
+        duckdb::vector<unique_ptr<ParsedExpression>> nullif_args;
+        nullif_args.push_back(std::move(children[1]));
+        nullif_args.push_back(
+            make_uniq<duckdb::ConstantExpression>(Value::BIGINT(0)));
+        children[1] = make_uniq<duckdb::FunctionExpression>(
+            "nullif", std::move(nullif_args));
+    }
+    unique_ptr<ParsedExpression> function =
+        make_uniq<duckdb::FunctionExpression>(name, std::move(children));
+    // The cast is unconditional: DuckDB types the result itself
+    // (DECIMAL division becomes DOUBLE), so the wire's claim about
+    // the child type says nothing about what DuckDB produced. The
+    // cast repairs the type, not the intermediate rounding; exact
+    // decimal division is the upgrade if a gate ever fails on it.
+    if (arith.result_as().id() != Resolved::TYPE_UNSPECIFIED) {
+        LogicalType target;
+        if (!ResolveType(b, arith.result_as(), &target)) {
+            return nullptr;
+        }
+        function =
+            make_uniq<duckdb::CastExpression>(target, std::move(function));
+    }
+    if (arith.result_as().id() == Resolved::DOUBLE) {
+        duckdb::vector<unique_ptr<ParsedExpression>> checked;
+        checked.push_back(std::move(function));
+        function = make_uniq<duckdb::FunctionExpression>("mysql_double",
+                                                         std::move(checked));
+    }
+    return function;
 }
 
 unique_ptr<ParsedExpression> BuildExpr(Builder& b, const Resolved::Expr& expr) {
@@ -565,80 +848,8 @@ unique_ptr<ParsedExpression> BuildExpr(Builder& b, const Resolved::Expr& expr) {
             return make_uniq<duckdb::ComparisonExpression>(
                 op, std::move(left), std::move(right));
         }
-        case Resolved::Expr::kArithmetic: {
-            const auto& arith = expr.arithmetic();
-            const char* name = nullptr;
-            switch (arith.op()) {
-                case Resolved::Arithmetic::ADD:
-                    name = "+";
-                    break;
-                case Resolved::Arithmetic::SUB:
-                    name = "-";
-                    break;
-                case Resolved::Arithmetic::MUL:
-                    name = "*";
-                    break;
-                case Resolved::Arithmetic::DIV:
-                    name = "/";
-                    break;
-                case Resolved::Arithmetic::MOD:
-                    name = "%";
-                    break;
-                default:
-                    b.Refuse("unknown arithmetic operator");
-                    return nullptr;
-            }
-            auto left = BuildExpr(b, arith.left());
-            if (left == nullptr) return nullptr;
-            auto right = BuildExpr(b, arith.right());
-            if (right == nullptr) return nullptr;
-            if (arith.result_as().id() == Resolved::DOUBLE) {
-                left = CastTo(b, arith.left(), arith.result_as(),
-                              std::move(left));
-                right = CastTo(b, arith.right(), arith.result_as(),
-                               std::move(right));
-                if (left == nullptr || right == nullptr) return nullptr;
-            }
-            duckdb::vector<unique_ptr<ParsedExpression>> children;
-            children.push_back(std::move(left));
-            children.push_back(std::move(right));
-            // MySQL's x/0 and x%0 are NULL; DuckDB's "/" divides through and
-            // its DOUBLE "%" gives NaN. NULLIF makes the divisor NULL.
-            // DuckDB runs "/" through DOUBLE, so quotients lose exactness
-            // past 2^53; the profile's monetary values stay well below.
-            if (arith.op() == Resolved::Arithmetic::DIV ||
-                arith.op() == Resolved::Arithmetic::MOD) {
-                duckdb::vector<unique_ptr<ParsedExpression>> nullif_args;
-                nullif_args.push_back(std::move(children[1]));
-                nullif_args.push_back(make_uniq<duckdb::ConstantExpression>(
-                    Value::BIGINT(0)));
-                children[1] = make_uniq<duckdb::FunctionExpression>(
-                    "nullif", std::move(nullif_args));
-            }
-            unique_ptr<ParsedExpression> function =
-                make_uniq<duckdb::FunctionExpression>(name,
-                                                      std::move(children));
-            // The cast is unconditional: DuckDB types the result itself
-            // (DECIMAL division becomes DOUBLE), so the wire's claim about
-            // the child type says nothing about what DuckDB produced. The
-            // cast repairs the type, not the intermediate rounding; exact
-            // decimal division is the upgrade if a gate ever fails on it.
-            if (arith.result_as().id() != Resolved::TYPE_UNSPECIFIED) {
-                LogicalType target;
-                if (!ResolveType(b, arith.result_as(), &target)) {
-                    return nullptr;
-                }
-                function = make_uniq<duckdb::CastExpression>(
-                    target, std::move(function));
-            }
-            if (arith.result_as().id() == Resolved::DOUBLE) {
-                duckdb::vector<unique_ptr<ParsedExpression>> checked;
-                checked.push_back(std::move(function));
-                function = make_uniq<duckdb::FunctionExpression>(
-                    "mysql_double", std::move(checked));
-            }
-            return function;
-        }
+        case Resolved::Expr::kArithmetic:
+            return build_arithmetic(b, expr);
         case Resolved::Expr::kBetween: {
             const auto& between = expr.between();
             auto value = BuildExpr(b, between.value());
@@ -867,7 +1078,7 @@ duckdb::unique_ptr<duckdb::TableRef> BuildRelation(
                      .emplace(base.relation_id(),
                               Builder::RelationInfo{
                                   static_cast<size_t>(desc.columns_size()),
-                                  &desc})
+                                  &desc, base.table_desc_index()})
                      .second) {
                 b.Refuse("duplicate relation id");
                 return nullptr;
@@ -889,7 +1100,7 @@ duckdb::unique_ptr<duckdb::TableRef> BuildRelation(
             if (!b.relations
                      .emplace(derived.relation_id(),
                               Builder::RelationInfo{
-                                  static_cast<size_t>(columns), nullptr})
+                                  static_cast<size_t>(columns), nullptr, 0})
                      .second) {
                 b.Refuse("duplicate relation id");
                 return nullptr;
@@ -1043,7 +1254,9 @@ duckdb::unique_ptr<duckdb::SelectStatement> BuildBlock(
 }  // namespace
 
 AstBuildResult BuildSelectStatement(const Resolved::Request& request,
-                                    const std::vector<uintptr_t>& handles) {
+                                    const std::vector<uintptr_t>& handles,
+                                    const std::vector<const pax::PaxTable*>&
+                                        stores) {
     AstBuildResult result;
     if (static_cast<size_t>(request.tables_size()) != handles.size()) {
         result.error = "table handle count does not match the request";
@@ -1053,7 +1266,7 @@ AstBuildResult BuildSelectStatement(const Resolved::Request& request,
         result.error = "request without a root query block";
         return result;
     }
-    Builder builder{request, handles, {}, {}};
+    Builder builder{request, handles, stores, {}, {}};
     auto statement = BuildBlock(builder, request.root());
     if (statement == nullptr) {
         result.error = builder.error.empty() ? "duckdb-query build failed"

@@ -10,6 +10,9 @@
 namespace duckdb {
 class SelectStatement;
 }
+namespace helios::storage::pax {
+class PaxTable;
+}
 
 namespace olap {
 
@@ -29,8 +32,17 @@ struct AstBuildResult {
     std::string error;  // non-empty means the request was refused
 };
 
+/**
+ * @brief Builds the DuckDB statement of `request`, or the reason it refuses
+ * `request`.
+ *
+ * @param stores The PAX store of each Request.tables entry. Column ranges
+ * are read from it after the statement's read view opens, and bound every
+ * value the statement can read.
+ */
 AstBuildResult BuildSelectStatement(
     const Helios::Protocol::TxExecuteDuckdbQuery::Request& request,
-    const std::vector<uintptr_t>& table_handles);
+    const std::vector<uintptr_t>& table_handles,
+    const std::vector<const helios::storage::pax::PaxTable*>& stores);
 
 }  // namespace olap
