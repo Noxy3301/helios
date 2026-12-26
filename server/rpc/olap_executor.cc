@@ -1064,6 +1064,11 @@ void pax_scan(ClientContext&, TableFunctionInput& data, DataChunk& output) {
         copy_group_images(local_state, snapshot_epoch);
         if (late != nullptr) {
           drop_invalid_dates_from(rows_emitted);
+          // A slot with no row at the snapshot leaves the row the in-place
+          // read wrote behind, and its NULL bits must not reach the next row.
+          for (idx_t column = 0; column < scan_columns.size(); column++) {
+            FlatVector::SetNull(output.data[column], rows_emitted, false);
+          }
           emit_image(*late);
           continue;
         }
