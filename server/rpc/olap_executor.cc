@@ -23,6 +23,7 @@
 #include "duckdb_ast_builder.hh"
 
 #include <duckdb/common/exception/conversion_exception.hpp>
+#include <duckdb/common/types/decimal.hpp>
 #include <duckdb/common/vector_operations/ternary_executor.hpp>
 #include <duckdb/common/vector_operations/unary_executor.hpp>
 #include <duckdb/function/scalar_function.hpp>
@@ -1202,6 +1203,27 @@ void pax_scan(ClientContext&, TableFunctionInput& data, DataChunk& output) {
   output.SetCardinality(rows_emitted);
 }
 
+// Prints entry `at` of a DECIMAL vector, whose width decides how it is stored.
+std::string decimal_text(const LogicalType& type,
+                         const UnifiedVectorFormat& format, idx_t at) {
+  const uint8_t width = duckdb::DecimalType::GetWidth(type);
+  const uint8_t scale = duckdb::DecimalType::GetScale(type);
+  switch (type.InternalType()) {
+    case PhysicalType::INT16:
+      return duckdb::Decimal::ToString(
+          UnifiedVectorFormat::GetData<int16_t>(format)[at], width, scale);
+    case PhysicalType::INT32:
+      return duckdb::Decimal::ToString(
+          UnifiedVectorFormat::GetData<int32_t>(format)[at], width, scale);
+    case PhysicalType::INT64:
+      return duckdb::Decimal::ToString(
+          UnifiedVectorFormat::GetData<int64_t>(format)[at], width, scale);
+    default:
+      return duckdb::Decimal::ToString(
+          UnifiedVectorFormat::GetData<hugeint_t>(format)[at], width, scale);
+  }
+}
+
 /**
  * @brief Appends the rows of one result chunk to `response` in the Helios
  * packed row format.
@@ -1209,8 +1231,8 @@ void pax_scan(ClientContext&, TableFunctionInput& data, DataChunk& output) {
  * @details A chunk is DuckDB's unit of data: up to STANDARD_VECTOR_SIZE rows
  * held as one vector per column. A query result is a list of chunks. Each
  * row becomes a null-flags field followed by one text field per column.
- * VARCHAR, INTEGER, BIGINT and BOOLEAN are read from the vectors; other
- * types go through Value::ToString(), which prints DECIMAL exactly and DATE
+ * VARCHAR, INTEGER, BIGINT, BOOLEAN and DECIMAL are read from the vectors;
+ * other types go through Value::ToString(). DECIMAL prints exactly and DATE
  * as "YYYY-MM-DD", the text MySQL's val_str gives these types.
  *
  * @note DuckDB computes DECIMAL division and AVG in DOUBLE
@@ -1278,6 +1300,11 @@ void pack_chunk(DataChunk& chunk,
           append_packed_field(
               body, UnifiedVectorFormat::GetData<bool>(format)[at] ? "1" : "0",
               /*is_null=*/false);
+          break;
+        case duckdb::LogicalTypeId::DECIMAL:
+          append_packed_field(body,
+                              decimal_text(chunk.data[c].GetType(), format, at),
+                              /*is_null=*/false);
           break;
         default:
           append_packed_field(body, chunk.GetValue(c, r).ToString(),
