@@ -13,3 +13,8 @@ SELECT id, v, 2 AS x FROM t ORDER BY x, id LIMIT 1;
 SELECT DISTINCT v, 'c' AS x FROM t ORDER BY x, v;
 SELECT COUNT(*), 1 AS x FROM t GROUP BY x;
 SELECT COUNT(*), 1 AS x FROM empty_t GROUP BY x;
+
+# SUBSTR counts the bytes of a binary string and takes a number: row path only.
+SET use_secondary_engine = ON, secondary_engine_cost_threshold = 0;
+SELECT id, ASCII(SUBSTR(b, 2, 1)) FROM t ORDER BY id;
+SELECT id, SUBSTR(v, 1, 1) FROM t ORDER BY id;
