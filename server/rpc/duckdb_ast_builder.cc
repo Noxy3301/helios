@@ -22,6 +22,7 @@
 #include "duckdb/parser/expression/subquery_expression.hpp"
 #include "duckdb/parser/group_by_node.hpp"
 #include "duckdb/parser/query_node/select_node.hpp"
+#include "duckdb/parser/query_node/set_operation_node.hpp"
 #include "duckdb/parser/result_modifier.hpp"
 #include "duckdb/parser/statement/select_statement.hpp"
 #include "duckdb/parser/tableref/joinref.hpp"
@@ -828,6 +829,24 @@ unique_ptr<ParsedExpression> BuildExpr(Builder& b, const Resolved::Expr& expr) {
     }
 }
 
+// A derived table's one query block, or the UNION ALL of its branches.
+duckdb::unique_ptr<duckdb::SelectStatement> BuildDerivedStatement(
+    Builder& b, const Resolved::DerivedTable& derived) {
+    auto statement = BuildBlock(b, derived.query());
+    if (statement == nullptr || derived.union_all_size() == 0) return statement;
+    auto set_op = make_uniq<duckdb::SetOperationNode>();
+    set_op->setop_type = duckdb::SetOperationType::UNION;
+    set_op->setop_all = true;
+    set_op->children.push_back(std::move(statement->node));
+    for (const auto& branch : derived.union_all()) {
+        auto built = BuildBlock(b, branch);
+        if (built == nullptr) return nullptr;
+        set_op->children.push_back(std::move(built->node));
+    }
+    statement->node = std::move(set_op);
+    return statement;
+}
+
 duckdb::unique_ptr<duckdb::TableRef> BuildRelation(
     Builder& b, const Resolved::Relation& relation) {
     switch (relation.node_case()) {
@@ -865,7 +884,7 @@ duckdb::unique_ptr<duckdb::TableRef> BuildRelation(
         case Resolved::Relation::kDerived: {
             const auto& derived = relation.derived();
             const int columns = derived.query().select_size();
-            auto statement = BuildBlock(b, derived.query());
+            auto statement = BuildDerivedStatement(b, derived);
             if (statement == nullptr) return nullptr;
             if (!b.relations
                      .emplace(derived.relation_id(),

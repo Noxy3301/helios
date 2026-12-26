@@ -1226,6 +1226,91 @@ bool build_base_table(Builder& b, Table_ref* table_ref,
     return true;
 }
 
+// Checks one branch of a UNION ALL. Its columns must have the same resolved
+// types as those of the first branch, nullability included.
+bool admit_union_branch(Builder& b, const Resolved::QueryBlock& first,
+                        const Resolved::QueryBlock& branch) {
+    for (int i = 0; i < branch.select_size(); i++) {
+        const auto& expr = branch.select(i).expression();
+        const auto& type = expr.result_type();
+        // DuckDB can compute these through DOUBLE.
+        if (contains_decimal_avg(b, expr) ||
+            contains_decimal_quotient(b, expr)) {
+            return b.refuse("decimal AVG or quotient in a derived UNION");
+        }
+        // MySQL pads BINARY(n) branches to one width.
+        if (type.id() == Resolved::VARCHAR && type.collation_id() == 63) {
+            return b.refuse("binary string in a derived UNION");
+        }
+        if (type.SerializeAsString() !=
+            first.select(i).expression().result_type().SerializeAsString()) {
+            return b.refuse("derived UNION branches differ in column type");
+        }
+    }
+    return true;
+}
+
+// Builds a derived table that is a flat UNION ALL of plain query blocks, and
+// refuses every other set operation.
+bool build_union_all(Builder& b, Query_expression* unit,
+                     Resolved::DerivedTable* out) {
+    if (unit->is_recursive()) {
+        return b.refuse("recursive CTE is unsupported");
+    }
+    if (unit->query_term()->term_type() != QT_UNION) {
+        return b.refuse("derived set operation is not a UNION");
+    }
+    Query_term_set_op* set_op = unit->set_operation();
+    // m_last_distinct is the last operand with DISTINCT on its left; 0 means
+    // every operator is ALL.
+    if (set_op->m_last_distinct != 0) {
+        return b.refuse("derived UNION DISTINCT is unsupported");
+    }
+    Query_block* post = set_op->query_block();
+    if (post->order_list.elements > 0 || post->has_limit()) {
+        return b.refuse("derived UNION with ORDER BY or LIMIT");
+    }
+    for (size_t k = 0; k < set_op->m_children.size(); k++) {
+        Query_term* term = set_op->m_children[k];
+        if (term->term_type() != QT_QUERY_BLOCK) {
+            return b.refuse("nested set operation in a derived UNION");
+        }
+        auto* branch = k == 0 ? out->mutable_query() : out->add_union_all();
+        if (!build_block(b, term->query_block(), branch) ||
+            !admit_union_branch(b, out->query(), *branch)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool build_derived(Builder& b, Table_ref* table_ref,
+                   Resolved::DerivedTable* out) {
+    Query_expression* unit = table_ref->derived_query_expression();
+    if (unit == nullptr) {
+        return b.refuse("derived table shape is unsupported");
+    }
+    const uint32_t relation_id = b.next_relation_id++;
+    if (!b.relation_ids.emplace(table_ref, relation_id).second) {
+        return b.refuse("derived table appears twice");
+    }
+    out->set_relation_id(relation_id);
+    if (unit->is_set_operation()) return build_union_all(b, unit, out);
+    if (!build_block(b, unit->first_query_block(), out->mutable_query())) {
+        return false;
+    }
+    // A UNION ALL branch carries neither of these.
+    for (const auto& item : out->query().select()) {
+        if (contains_decimal_avg(b, item.expression())) {
+            b.avg_relations.insert(relation_id);
+        }
+        if (contains_decimal_quotient(b, item.expression())) {
+            b.quotient_relations.insert(relation_id);
+        }
+    }
+    return true;
+}
+
 // Builds one join list. MySQL stores the list in reverse of the written
 // order; restoring that order and folding left keeps LEFT JOIN sides
 // correct.
@@ -1251,27 +1336,8 @@ bool build_nest(Builder& b, const mem_root_deque<Table_ref*>& nest,
             if (!table_ref->uses_materialization()) {
                 return b.refuse("merged view wrapper in the join list");
             }
-            Query_expression* unit = table_ref->derived_query_expression();
-            if (unit == nullptr || unit->is_set_operation()) {
-                return b.refuse("derived table shape is unsupported");
-            }
-            const uint32_t relation_id = b.next_relation_id++;
-            if (!b.relation_ids.emplace(table_ref, relation_id).second) {
-                return b.refuse("derived table appears twice");
-            }
-            auto* derived = leaf.mutable_derived();
-            derived->set_relation_id(relation_id);
-            if (!build_block(b, unit->first_query_block(),
-                             derived->mutable_query())) {
+            if (!build_derived(b, table_ref, leaf.mutable_derived())) {
                 return false;
-            }
-            for (const auto& item : derived->query().select()) {
-                if (contains_decimal_avg(b, item.expression())) {
-                    b.avg_relations.insert(relation_id);
-                }
-                if (contains_decimal_quotient(b, item.expression())) {
-                    b.quotient_relations.insert(relation_id);
-                }
             }
         } else {
             if (!build_base_table(b, table_ref, &leaf)) return false;
