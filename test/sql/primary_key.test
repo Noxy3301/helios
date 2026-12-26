@@ -1,0 +1,41 @@
+# Lookups and ranges on the primary key, and on a UNIQUE index over its columns
+# that the primary index serves.
+CREATE TABLE a (id INT PRIMARY KEY, v INT, UNIQUE KEY alias (id));
+CREATE TABLE b (x VARCHAR(5), y INT, z INT, v INT, PRIMARY KEY (x, y, z), UNIQUE KEY alias (x, y, z));
+INSERT INTO a VALUES (15, 5), (1, 1), (10, 4), (3, 2), (5, 3);
+INSERT INTO b VALUES ('b', 1, 1, 1), ('b', 1, 2, 2), ('b', 3, 1, 3), ('b', 6, 1, 4), ('ab', 1, 9, 5), ('c', 3, 1, 6);
+
+let $i = 2;
+while ($i)
+{
+  let $path = `SELECT ELT($i, 'plan', 'row')`;
+  eval SET GLOBAL helios_read_path = '$path';
+  let $k = 2;
+  while ($k)
+  {
+    let $key = `SELECT ELT($k, 'PRIMARY', 'alias')`;
+    eval SELECT * FROM a FORCE INDEX ($key) WHERE id = 5;
+    eval SELECT * FROM a FORCE INDEX ($key) WHERE id = 4;
+    eval SELECT id FROM a FORCE INDEX ($key) WHERE id < 5 ORDER BY id;
+    eval SELECT id FROM a FORCE INDEX ($key) WHERE id <= 5 ORDER BY id;
+    eval SELECT id FROM a FORCE INDEX ($key) WHERE id > 5 ORDER BY id;
+    eval SELECT id FROM a FORCE INDEX ($key) WHERE id >= 5 ORDER BY id;
+    eval SELECT id FROM a FORCE INDEX ($key) WHERE id > 1 AND id < 10 ORDER BY id DESC;
+    eval SELECT id FROM a FORCE INDEX ($key) WHERE id IN (1, 4, 15) ORDER BY id;
+    eval SELECT MIN(id), MAX(id) FROM a FORCE INDEX ($key);
+    eval SELECT * FROM b FORCE INDEX ($key) WHERE x = 'b' AND y = 1 AND z = 2;
+    eval SELECT y, z FROM b FORCE INDEX ($key) WHERE x = 'b' ORDER BY y, z;
+    eval SELECT y, z FROM b FORCE INDEX ($key) WHERE x = 'b' AND y < 3 ORDER BY y, z;
+    eval SELECT y, z FROM b FORCE INDEX ($key) WHERE x = 'b' AND y > 1 AND y <= 6 ORDER BY y, z;
+    eval SELECT x, y FROM b FORCE INDEX ($key) WHERE x >= 'b' ORDER BY x, y, z;
+    eval SELECT v FROM b FORCE INDEX ($key) WHERE (x, y, z) IN (('ab', 1, 9), ('b', 3, 1), ('c', 1, 1)) ORDER BY v;
+    dec $k;
+  }
+  dec $i;
+}
+
+# The alias follows a moved and a deleted row.
+UPDATE a SET id = 7 WHERE id = 1;
+DELETE a FROM a FORCE INDEX (alias) WHERE id = 3;
+SELECT * FROM a FORCE INDEX (alias) ORDER BY id;
+SELECT * FROM a FORCE INDEX (alias) WHERE id IN (1, 3);
