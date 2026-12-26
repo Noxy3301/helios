@@ -84,8 +84,7 @@ std::string run_tasks(size_t tasks, unsigned threads,
 
 Logger::Logger(const Config &config, WalIo io)
     : work_dir_(config.work_dir),
-      wal_(config.work_dir, std::move(io), config.wal_segment_bytes,
-           config.wal_direct_io) {
+      wal_(config.work_dir, std::move(io), config.wal_segment_bytes) {
   helios::storage::util::set_log_pattern();
 }
 

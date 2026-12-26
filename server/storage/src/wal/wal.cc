@@ -8,7 +8,6 @@
 
 #include <errno.h>
 #include <fcntl.h>
-#include <limits.h>
 #include <sys/file.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -370,12 +369,10 @@ std::string Wal::TemporaryPath(uint64_t segment_number) const {
   return directory_ + name;
 }
 
-Wal::Wal(const std::string &work_dir, WalIo io, uint64_t segment_bytes,
-         bool direct_io)
+Wal::Wal(const std::string &work_dir, WalIo io, uint64_t segment_bytes)
     : io_(std::move(io)),
       segment_bytes_(segment_bytes),
-      spare_target_bytes_(kSpareSegments * segment_bytes),
-      direct_io_(direct_io) {
+      spare_target_bytes_(kSpareSegments * segment_bytes) {
   // Resolve the path and create the directory.
   // Strip a trailing separator first; parent_path() below must name the
   // true parent, not the directory itself.
@@ -430,7 +427,7 @@ Wal::Wal(const std::string &work_dir, WalIo io, uint64_t segment_bytes,
     throw std::invalid_argument("segment size");
   }
   // Groups start and end on blocks, which O_DIRECT then sees aligned.
-  if (direct_io_ && block_bytes_ % kDirectIoAlignment != 0) {
+  if (block_bytes_ % kDirectIoAlignment != 0) {
     ::close(directory_fd_);
     directory_fd_ = -1;
     throw std::invalid_argument("filesystem block for O_DIRECT");
@@ -458,35 +455,6 @@ uint64_t Wal::PaddedEnd(uint64_t end) const {
   const uint64_t gap = -end & (block_bytes_ - 1);
   if (gap == 0) return end;
   return end + gap + (gap < kHeaderSize ? block_bytes_ : 0);
-}
-
-// Writes every byte `iov` names at `offset`, at most IOV_MAX iovecs a call; a
-// short write resumes inside the iovec it stopped in, which `iov` records.
-bool Wal::WriteAllAt(std::vector<iovec> &iov, off_t offset, int &error) {
-  size_t next = 0;
-  while (next != iov.size()) {
-    const auto count =
-        static_cast<int>(std::min<size_t>(iov.size() - next, IOV_MAX));
-    const ssize_t written =
-        io_.pwritev(active_.fd, iov.data() + next, count, offset);
-    if (written < 0 && errno == EINTR) continue;
-    if (written <= 0) {
-      error = written == 0 ? EIO : errno;
-      return false;
-    }
-
-    offset += written;
-    auto left = static_cast<size_t>(written);
-    while (next != iov.size() && left >= iov[next].iov_len) {
-      left -= iov[next].iov_len;
-      ++next;
-    }
-    if (left != 0) {
-      iov[next].iov_base = static_cast<uint8_t *>(iov[next].iov_base) + left;
-      iov[next].iov_len -= left;
-    }
-  }
-  return true;
 }
 
 bool Wal::PreadAll(int fd, uint8_t *out, size_t size, off_t offset,
@@ -682,7 +650,7 @@ WalScanResult Wal::FinishScan(WalScanResult &&result, bool fresh,
     active_.fd = active.fd;
   }
   // The repairs above went through the page cache; appends bypass it.
-  if (direct_io_ && !SetDirectIo(active.fd, error)) {
+  if (!SetDirectIo(active.fd, error)) {
     return IoFailure("set O_DIRECT on " + SegmentPath(active.segment_number),
                      error);
   }
@@ -1027,32 +995,41 @@ void Wal::PublishEnd(const WalPosition &end, uint64_t written) {
 
 // Writes `iov` at `offset` and persists it: nothing may report it durable
 // before this returns.
-bool Wal::WriteAndSync(std::vector<iovec> &iov, uint64_t offset, int &error) {
+bool Wal::WriteAndSync(const std::vector<iovec> &iov, uint64_t offset,
+                       int &error) {
   auto &trace = FlushTrace::Instance();
   const bool traced = trace.Enabled();
   const int64_t write_begin = traced ? FlushTrace::Now() : 0;
   // O_DIRECT takes the group as one aligned buffer. Zeroes pad it to a
   // multiple of the alignment, which only an end record leaves short.
-  if (direct_io_) {
-    size_t size = 0;
-    for (const iovec &part : iov) size += part.iov_len;
-    const size_t padded = (size + kDirectIoAlignment - 1) & -kDirectIoAlignment;
-    if (direct_buffer_.size() < padded + kDirectIoAlignment) {
-      direct_buffer_.resize(padded + kDirectIoAlignment);
-    }
-    auto *buffer = reinterpret_cast<uint8_t *>(
-        (reinterpret_cast<uintptr_t>(direct_buffer_.data()) +
-         kDirectIoAlignment - 1) &
-        -kDirectIoAlignment);
-    uint8_t *out = buffer;
-    for (const iovec &part : iov) {
-      std::memcpy(out, part.iov_base, part.iov_len);
-      out += part.iov_len;
-    }
-    std::memset(out, 0, padded - size);
-    iov.assign(1, {buffer, padded});
+  size_t size = 0;
+  for (const iovec &part : iov) size += part.iov_len;
+  const size_t padded = (size + kDirectIoAlignment - 1) & -kDirectIoAlignment;
+  if (direct_buffer_.size() < padded + kDirectIoAlignment) {
+    direct_buffer_.resize(padded + kDirectIoAlignment);
   }
-  if (!WriteAllAt(iov, static_cast<off_t>(offset), error)) return false;
+  auto *buffer = reinterpret_cast<uint8_t *>(
+      (reinterpret_cast<uintptr_t>(direct_buffer_.data()) + kDirectIoAlignment -
+       1) &
+      -kDirectIoAlignment);
+  uint8_t *out = buffer;
+  for (const iovec &part : iov) {
+    std::memcpy(out, part.iov_base, part.iov_len);
+    out += part.iov_len;
+  }
+  std::memset(out, 0, padded - size);
+  iovec part{buffer, padded};
+  for (auto at = static_cast<off_t>(offset); part.iov_len != 0;) {
+    const ssize_t written = io_.pwritev(active_.fd, &part, 1, at);
+    if (written < 0 && errno == EINTR) continue;
+    if (written <= 0) {
+      error = written == 0 ? EIO : errno;
+      return false;
+    }
+    part.iov_base = static_cast<uint8_t *>(part.iov_base) + written;
+    part.iov_len -= static_cast<size_t>(written);
+    at += written;
+  }
   if (traced) trace.GroupWrite(write_begin, FlushTrace::Now());
   // The records are written but not yet known durable: a Sync commit
   // waiting on this group must not have been reported when this point
@@ -1071,7 +1048,7 @@ bool Wal::WriteAndSync(std::vector<iovec> &iov, uint64_t offset, int &error) {
 bool Wal::Rotate(std::vector<iovec> &iov, size_t group_size, int &error) {
   Segment next;
   if (!AcquireReady(next, error)) return false;
-  if (direct_io_ && !SetDirectIo(next.fd, error)) {
+  if (!SetDirectIo(next.fd, error)) {
     ::close(next.fd);
     return false;
   }

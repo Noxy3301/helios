@@ -165,12 +165,12 @@ class Wal {
   /**
    * @brief Opens the directory and takes an exclusive lock on it.
    * @details The constructor reads nothing; Scan finds the end of the log.
+   * Groups are written to the active segment with O_DIRECT, so the
+   * filesystem block must be a multiple of 4096.
    * @param[in] segment_bytes A multiple of the filesystem block.
-   * @param[in] direct_io Writes groups to the active segment with O_DIRECT;
-   * the filesystem block must then be a multiple of 4096.
    */
   Wal(const std::string &work_dir, WalIo io = WalIo::Posix(),
-      uint64_t segment_bytes = kWalSegmentBytes, bool direct_io = false);
+      uint64_t segment_bytes = kWalSegmentBytes);
   ~Wal();
 
   Wal(const Wal &) = delete;
@@ -341,9 +341,8 @@ class Wal {
   bool WriteZeroesAndSync(int fd, off_t from, off_t to, int &error);
   bool WritePadding(int fd, uint64_t segment_number, uint64_t offset,
                     int &error);
-  bool WriteAllAt(std::vector<iovec> &iov, off_t offset, int &error);
   bool Fdatasync(int fd, int &error);
-  bool WriteAndSync(std::vector<iovec> &iov, uint64_t offset, int &error);
+  bool WriteAndSync(const std::vector<iovec> &iov, uint64_t offset, int &error);
   bool FormatSegment(uint64_t segment_number, uint64_t recycled, int &fd,
                      int &error);
   bool Prepare(bool miss, int &error);
@@ -369,7 +368,6 @@ class Wal {
   WalIo io_;
   const uint64_t segment_bytes_;
   const uint64_t spare_target_bytes_;
-  const bool direct_io_;
   // Holds a group's bytes for an O_DIRECT write, with room to align them.
   std::vector<uint8_t> direct_buffer_;
   uint64_t block_bytes_{0};
