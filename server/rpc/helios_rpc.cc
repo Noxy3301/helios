@@ -5,6 +5,7 @@
 
 #include <string>
 
+#include <google/protobuf/io/coded_stream.h>
 #include <spdlog/spdlog.h>
 
 #include "common/rpc_flat.h"
@@ -47,8 +48,14 @@ bool HeliosRpc::handle_rpc(std::string_view message,
     Request request;
     Helios::Protocol::Response response;
 
-    if (!request.ParseFromArray(message.data(),
-                                static_cast<int>(message.size()))) {
+    // Each joined table nests two messages, so a 61-table join, MySQL's
+    // largest, exceeds protobuf's default depth of 100. The limit is the
+    // default of DuckDB's max_expression_depth.
+    google::protobuf::io::CodedInputStream in(
+        reinterpret_cast<const uint8_t*>(message.data()),
+        static_cast<int>(message.size()));
+    in.SetRecursionLimit(1000);
+    if (!request.ParseFromCodedStream(&in) || !in.ConsumedEntireMessage()) {
         SPDLOG_ERROR("Malformed request envelope ({} bytes)", message.size());
         response.set_error("malformed request");
     } else {

@@ -512,6 +512,9 @@ message TxExecuteDuckdbQuery {
     message DerivedTable {
         uint32 relation_id = 1;
         QueryBlock query = 2;
+        // Second and later UNION ALL branches in written order; empty for a
+        // plain derived table.
+        repeated QueryBlock union_all = 3;
     }
     message JoinRel {
         enum Type {
