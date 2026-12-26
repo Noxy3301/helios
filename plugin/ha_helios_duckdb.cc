@@ -439,6 +439,11 @@ bool execute_duckdb_query(JOIN *join, Query_result *result) {
 
 bool PrepareSecondaryEngine(THD *thd, LEX *lex) {
   set_duckdb_fail_reason(thd, nullptr);
+  // A commit does not validate what DuckDB read, so INSERT ... SELECT and
+  // CREATE TABLE ... SELECT read through the row path.
+  if (lex->sql_command != SQLCOM_SELECT) {
+    return raise_duckdb_error(thd, "HELIOS_DUCKDB supports only SELECT");
+  }
   lex->add_statement_options(OPTION_NO_CONST_TABLES |
                              OPTION_NO_SUBQUERY_DURING_OPTIMIZATION);
 
