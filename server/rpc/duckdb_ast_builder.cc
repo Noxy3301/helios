@@ -1173,6 +1173,19 @@ unique_ptr<ParsedExpression> clamp_to_bigint(uint64_t v) {
             v, std::numeric_limits<int64_t>::max()))));
 }
 
+unique_ptr<ParsedExpression> BuildGroupKey(Builder& b,
+                                           const Resolved::Expr& expr) {
+    auto built = BuildExpr(b, expr);
+    if (built == nullptr) return nullptr;
+    built = CollateKey(b, expr.result_type(), std::move(built));
+    if (built == nullptr || !expr.has_literal()) return built;
+    // DuckDB reads a bare integer key as a column position, so hide the
+    // literal in a cast. Without the key an empty input would return a row.
+    LogicalType type;
+    if (!ResolveType(b, expr.result_type(), &type)) return nullptr;
+    return make_uniq<duckdb::CastExpression>(type, std::move(built));
+}
+
 duckdb::unique_ptr<duckdb::SelectStatement> BuildBlock(
     Builder& b, const Resolved::QueryBlock& block) {
     if (!block.has_from()) {
@@ -1194,10 +1207,7 @@ duckdb::unique_ptr<duckdb::SelectStatement> BuildBlock(
     if (block.group_by_size() > 0) {
         duckdb::GroupingSet grouping_set;
         for (int i = 0; i < block.group_by_size(); ++i) {
-            auto built = BuildExpr(b, block.group_by(i));
-            if (built == nullptr) return nullptr;
-            built = CollateKey(b, block.group_by(i).result_type(),
-                               std::move(built));
+            auto built = BuildGroupKey(b, block.group_by(i));
             if (built == nullptr) return nullptr;
             node->groups.group_expressions.push_back(std::move(built));
             grouping_set.insert(static_cast<duckdb::idx_t>(i));
@@ -1226,6 +1236,9 @@ duckdb::unique_ptr<duckdb::SelectStatement> BuildBlock(
     if (block.order_by_size() > 0) {
         auto order = make_uniq<duckdb::OrderModifier>();
         for (const auto& key : block.order_by()) {
+            // A literal orders nothing, and DuckDB reads an integer one as a
+            // column position.
+            if (key.expression().has_literal()) continue;
             auto built = BuildExpr(b, key.expression());
             if (built == nullptr) return nullptr;
             built = CollateKey(b, key.expression().result_type(),
@@ -1238,7 +1251,7 @@ duckdb::unique_ptr<duckdb::SelectStatement> BuildBlock(
                                   : duckdb::OrderByNullType::NULLS_LAST,
                 std::move(built));
         }
-        node->modifiers.push_back(std::move(order));
+        if (!order->orders.empty()) node->modifiers.push_back(std::move(order));
     }
     if (block.has_limit() || block.has_offset()) {
         auto limit = make_uniq<duckdb::LimitModifier>();
