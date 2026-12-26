@@ -1,0 +1,27 @@
+CREATE TABLE a (id INT PRIMARY KEY, n INT);
+CREATE TABLE b (id INT PRIMARY KEY, n INT);
+ALTER TABLE a SECONDARY_ENGINE = HELIOS_DUCKDB;
+ALTER TABLE a SECONDARY_LOAD;
+ALTER TABLE b SECONDARY_ENGINE = HELIOS_DUCKDB;
+ALTER TABLE b SECONDARY_LOAD;
+INSERT INTO b VALUES (7, 7);
+SET use_secondary_engine = FORCED;
+INSERT INTO a SELECT 1, COUNT(*) FROM b;
+ERROR HY000: Secondary engine operation failed. HELIOS_DUCKDB supports only SELECT.
+CREATE TABLE c AS SELECT * FROM b;
+ERROR HY000: Secondary engine operation failed. HELIOS_DUCKDB supports only SELECT.
+SET use_secondary_engine = ON, secondary_engine_cost_threshold = 0;
+INSERT INTO a SELECT 1, COUNT(*) FROM b;
+CREATE TABLE c AS SELECT * FROM b;
+SHOW SESSION STATUS LIKE 'Secondary_engine_execution_count';
+Variable_name	Value
+Secondary_engine_execution_count	0
+SELECT * FROM a;
+id	n
+1	1
+SELECT * FROM c;
+id	n
+7	7
+SHOW SESSION STATUS LIKE 'Secondary_engine_execution_count';
+Variable_name	Value
+Secondary_engine_execution_count	1

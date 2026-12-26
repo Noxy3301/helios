@@ -1,0 +1,21 @@
+# INSERT and CREATE TABLE ... SELECT never read through DuckDB: a commit does
+# not validate what DuckDB read, so two could commit in no serial order.
+CREATE TABLE a (id INT PRIMARY KEY, n INT);
+CREATE TABLE b (id INT PRIMARY KEY, n INT);
+--let $t = a
+--source include/offload.inc
+--let $t = b
+--source include/offload.inc
+INSERT INTO b VALUES (7, 7);
+SET use_secondary_engine = FORCED;
+--error 3889
+INSERT INTO a SELECT 1, COUNT(*) FROM b;
+--error 3889
+CREATE TABLE c AS SELECT * FROM b;
+SET use_secondary_engine = ON, secondary_engine_cost_threshold = 0;
+INSERT INTO a SELECT 1, COUNT(*) FROM b;
+CREATE TABLE c AS SELECT * FROM b;
+SHOW SESSION STATUS LIKE 'Secondary_engine_execution_count';
+SELECT * FROM a;
+SELECT * FROM c;
+SHOW SESSION STATUS LIKE 'Secondary_engine_execution_count';

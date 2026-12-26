@@ -35,12 +35,33 @@ def restart_services():
     return False
   return True
 
+def run_sql_file(path):
+  """Run one SQL file in its own database and compare the output with its .result."""
+  name = os.path.splitext(os.path.basename(path))[0]
+  bin_dir = os.path.abspath("build/runtime_output_directory")
+  log_dir = os.path.abspath("helios_data/logs")
+  login = f"--host={SERVER_HOST} --port={MYSQLD_PORT} --user=root"
+  print(f"{name}: ", end="", flush=True)
+  return os.system(
+      f"{bin_dir}/mysql {login} -e 'DROP DATABASE IF EXISTS {name}; CREATE DATABASE {name}' && "
+      f"cd test/sql && {bin_dir}/mysqltest {login} --database={name} --logdir={log_dir} "
+      f"--test-file={name}.test --result-file={name}.result {'--record' if args.record else ''}")
+
 def run_tests(test_files):
   if os.system(f"./scripts/build_partial.sh {QUIET}") != 0:
     print("Error: build_partial.sh failed", file=sys.stderr)
     return 1
   exit_value = 0
-  for f in test_files:
+  # The SQL files share one stack; a script may restart or reconfigure its own.
+  sql_files = [f for f in test_files if f.endswith(".test")]
+  scripts = [f for f in test_files if f not in sql_files]
+  if sql_files:
+    if restart_services():
+      failed = [f for f in sql_files if run_sql_file(f) != 0]
+      exit_value = 1 if failed else 0
+    else:
+      exit_value = 1
+  for f in scripts:
     if not restart_services():
       exit_value = 1
       break
@@ -55,28 +76,23 @@ def run_tests(test_files):
   os.system(f"./scripts/stop_server.sh {QUIET}")
   return exit_value
 
+def find_test(name):
+  """Return the test a path or a bare name, with or without its suffix, stands for."""
+  for directory in ("", "test/sql", "test/pytest", "test/pytest/tpc-c"):
+    for suffix in ("", ".test", ".py"):
+      path = os.path.join(directory, name + suffix)
+      if os.path.isfile(path):
+        return path
+  sys.exit(f"Error: Test file not found: {name}")
+
 def main():
-  # Named tests, or every test under test/pytest.
+  # Named tests, or every test.
   if args.tests:
-    test_files = []
-    for test in args.tests:
-      # A path relative to test/pytest/, or a bare file name.
-      if os.path.exists(test):
-        test_files.append(test)
-      elif os.path.exists(os.path.join("test/pytest", test)):
-        test_files.append(os.path.join("test/pytest", test))
-      elif os.path.exists(os.path.join("test/pytest", f"{test}.py")):
-        test_files.append(os.path.join("test/pytest", f"{test}.py"))
-      elif os.path.exists(os.path.join("test/pytest/tpc-c", test)):
-        test_files.append(os.path.join("test/pytest/tpc-c", test))
-      elif os.path.exists(os.path.join("test/pytest/tpc-c", f"{test}.py")):
-        test_files.append(os.path.join("test/pytest/tpc-c", f"{test}.py"))
-      else:
-        sys.exit(f"Error: Test file not found: {test}")
+    test_files = [find_test(name) for name in args.tests]
   else:
-    test_files = glob.glob(os.path.join("test/pytest", "**", "*.py"), recursive=True)
+    test_files = sorted(glob.glob("test/sql/*.test"))
     # utils/ holds fixtures, not tests.
-    test_files = [f for f in test_files if "/utils/" not in f]
+    test_files += [f for f in glob.glob("test/pytest/**/*.py", recursive=True) if "/utils/" not in f]
 
   if not test_files:
     print("Error: No test files found")
@@ -94,5 +110,7 @@ if __name__ == "__main__":
   parser = argparse.ArgumentParser(description='Connect to MySQL')
   parser.add_argument('tests', nargs='*',
                       help='specific test files to run (e.g., insert.py, select, test/pytest/update.py). If not specified, all tests will be run.')
+  parser.add_argument('--record', action='store_true',
+                      help='write the .result of each SQL file instead of comparing with it')
   args = parser.parse_args()
   main()
