@@ -906,13 +906,13 @@ TEST_F(WalSegmentTest, DirectWritesRecoverGroupsOfAnySize) {
   std::vector<std::string> keys;
   EpochNumber epoch = 0;
   {
-    Wal wal(dir, DirectIo(), kSegment, true);
+    Wal wal(dir, DirectIo(), kSegment);
     ASSERT_EQ(wal.Scan().status, WalScanResult::Status::kOk);
     AppendUnevenGroups(wal, 20, epoch, acknowledged, keys);
     EXPECT_GT(wal.active_segment(), 2u);
   }
   {
-    Wal wal(dir, DirectIo(), kSegment, true);
+    Wal wal(dir, DirectIo(), kSegment);
     const auto recovered = Recover(wal);
     ASSERT_EQ(recovered.scan.status, WalScanResult::Status::kOk);
     EXPECT_EQ(recovered.epochs, acknowledged);
@@ -940,7 +940,7 @@ TEST_F(WalSegmentTest, DirectWritesRecoverAGroupEndingOnABlock) {
   ASSERT_FALSE(exact.empty());
 
   {
-    Wal wal(dir, DirectIo(), kSegment, true);
+    Wal wal(dir, DirectIo(), kSegment);
     ASSERT_EQ(wal.Scan().status, WalScanResult::Status::kOk);
     const uint64_t before = wal.write_offset();
     std::map<EpochNumber, PackedLogRecords> buckets;
@@ -969,7 +969,7 @@ TEST_F(WalSegmentTest, DirectWritesIntoARecycledSegmentReplayNoOldFrame) {
   uint64_t recycled_number = 0;
   uint64_t live_tail = 0;
   {
-    Wal wal(dir, DirectIo(), kSegment, true);
+    Wal wal(dir, DirectIo(), kSegment);
     ASSERT_EQ(wal.Scan().status, WalScanResult::Status::kOk);
     FillSegment(wal, epoch, ignored);
     Append(wal, ++epoch, ignored);

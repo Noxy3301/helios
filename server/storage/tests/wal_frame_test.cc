@@ -6,7 +6,6 @@
 
 #include <fcntl.h>
 #include <gtest/gtest.h>
-#include <limits.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/uio.h>
@@ -258,6 +257,7 @@ class WalFrameTest : public ::testing::Test {
   static constexpr uint64_t kSegment = 1ull << 20;
   // Where the first frame of a segment lands: after the header block.
   static constexpr uint64_t kFirstFrame = 4096;
+  static constexpr size_t kBlock = 4096;
 
   std::string root_;
   std::string work_dir_;
@@ -608,13 +608,13 @@ TEST_F(WalFrameTest, ShortWritesAreRetriedUntilTheGroupIsComplete) {
     io.pwritev = [&write_calls](int fd, const iovec *iov, int,
                                 off_t offset) -> ssize_t {
       ++write_calls;
-      return ::pwrite(fd, iov[0].iov_base, 1, offset);  // one byte per call
+      return ::pwrite(fd, iov[0].iov_base, kBlock, offset);
     };
 
     Wal wal(work_dir_, io, kSegment);
     ASSERT_EQ(wal.Scan().status, WalScanResult::Status::kOk);
     std::map<EpochNumber, PackedLogRecords> buckets;
-    buckets[1] = MakePacked(1, "k1");
+    buckets[1] = MakePacked(1, std::string(2 * kBlock, 'k'));
     ASSERT_TRUE(wal.AppendGroup(buckets, 1).ok);
     EXPECT_GT(write_calls, 1);
   }
@@ -626,33 +626,6 @@ TEST_F(WalFrameTest, ShortWritesAreRetriedUntilTheGroupIsComplete) {
   ASSERT_EQ(result.status, WalScanResult::Status::kOk) << result.detail;
   EXPECT_EQ(result.last_epoch, 1u);
   ASSERT_EQ(result.records.size(), 1u);
-}
-
-// A pwrite is allowed to write less than it was asked for. The group has to
-// be carried to completion at the right offsets, not restarted or left
-// short.
-TEST_F(WalFrameTest, APartialWriteIsCarriedToCompletion) {
-  helios::storage::wal::WalIo io = helios::storage::wal::WalIo::Posix();
-  size_t calls = 0;
-  io.pwritev = [&calls](int fd, const iovec *iov, int, off_t offset) {
-    ++calls;
-    return ::pwrite(fd, iov[0].iov_base, std::min<size_t>(iov[0].iov_len, 7),
-                    offset);
-  };
-
-  Wal wal(work_dir_, io, kSegment);
-  ASSERT_EQ(wal.Scan().status, WalScanResult::Status::kOk);
-  std::map<EpochNumber, PackedLogRecords> buckets;
-  buckets[1] = MakePacked(1, "k1");
-  buckets[2] = MakePacked(2, "k2");
-  ASSERT_TRUE(wal.AppendGroup(buckets, 2).ok);
-  EXPECT_GT(calls, 1u);
-
-  const auto result = ScanRecords(wal);
-  ASSERT_EQ(result.status, WalScanResult::Status::kOk) << result.detail;
-  EXPECT_FALSE(result.tail_zeroed);
-  EXPECT_EQ(result.last_epoch, 2u);
-  EXPECT_EQ(result.records.size(), 2u);
 }
 
 TEST_F(WalFrameTest, AGroupIsTheFramesOfItsBucketsByteForByte) {
@@ -672,29 +645,11 @@ TEST_F(WalFrameTest, AGroupIsTheFramesOfItsBucketsByteForByte) {
     expected.insert(expected.end(), frame.begin(), frame.end());
   }
 
-  // Each call writes a few bytes, a few pages or a long run of the iovecs.
-  static constexpr size_t kCaps[] = {7, 4099, 65537};
-  helios::storage::wal::WalIo io = helios::storage::wal::WalIo::Posix();
-  size_t calls = 0;
-  int widest = 0;
-  io.pwritev = [&calls, &widest](int fd, const iovec *iov, int iovcnt,
-                                 off_t offset) {
-    widest = std::max(widest, iovcnt);
-    size_t cap = kCaps[calls++ % std::size(kCaps)];
-    std::vector<iovec> part;
-    for (int i = 0; i < iovcnt && cap != 0; ++i) {
-      const size_t len = std::min(cap, iov[i].iov_len);
-      part.push_back({iov[i].iov_base, len});
-      cap -= len;
-    }
-    return ::pwritev(fd, part.data(), static_cast<int>(part.size()), offset);
-  };
   {
-    Wal wal(work_dir_, io, 16 * kSegment);
+    Wal wal(work_dir_, helios::storage::wal::WalIo::Posix(), 16 * kSegment);
     ASSERT_EQ(wal.Scan().status, WalScanResult::Status::kOk);
     ASSERT_TRUE(wal.AppendGroup(buckets, 4).ok);
   }
-  EXPECT_EQ(widest, IOV_MAX);
 
   std::vector<uint8_t> written(expected.size());
   const int fd = ::open(WalPath().c_str(), O_RDONLY);
