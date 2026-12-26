@@ -1,0 +1,14 @@
+CREATE TABLE t (id INT PRIMARY KEY, v INT);
+INSERT INTO t VALUES (1, 10), (2, 20);
+BEGIN;
+SELECT * FROM t WHERE id = 1 FOR UPDATE;
+id	v
+1	10
+UPDATE t SET v = 11 WHERE id = 1;
+UPDATE t SET v = 21 WHERE id = 2;
+COMMIT;
+ERROR HY000: Got error 149 - 'Lock deadlock; Retry transaction' during COMMIT
+SELECT * FROM t ORDER BY id;
+id	v
+1	11
+2	20

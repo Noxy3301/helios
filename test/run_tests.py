@@ -109,7 +109,7 @@ def main():
 if __name__ == "__main__":
   parser = argparse.ArgumentParser(description='Connect to MySQL')
   parser.add_argument('tests', nargs='*',
-                      help='specific test files to run (e.g., insert.py, select, test/pytest/update.py). If not specified, all tests will be run.')
+                      help='specific test files to run (e.g., basic, update.py, test/pytest/update.py). If not specified, all tests will be run.')
   parser.add_argument('--record', action='store_true',
                       help='write the .result of each SQL file instead of comparing with it')
   args = parser.parse_args()
