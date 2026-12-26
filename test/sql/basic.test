@@ -1,0 +1,12 @@
+# INSERT and SELECT keep every row and column, NULL apart from ''.
+CREATE TABLE a (id INT PRIMARY KEY, s VARCHAR(50), c CHAR(5), n INT);
+CREATE TABLE b LIKE a;
+INSERT INTO a VALUES (1, 'alice', '', 10), (2, '', NULL, NULL);
+INSERT INTO a (id, n) VALUES (3, 30);
+INSERT INTO b VALUES (1, 'bob', 'b', 11);
+SELECT * FROM a ORDER BY id;
+SELECT * FROM b;
+SELECT n, id FROM a WHERE s IS NULL;
+SELECT id FROM a WHERE s = '';
+SELECT id FROM a WHERE s = 'alice' AND n = 10;
+SELECT id FROM a WHERE id = 4;

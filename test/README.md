@@ -16,7 +16,7 @@ starts and stops the storage server and MySQL itself:
 ```bash
 ./scripts/build.sh
 python3 test/run_tests.py            # every test
-python3 test/run_tests.py insert.py select   # named tests
+python3 test/run_tests.py basic update.py   # named tests
 python3 test/run_tests.py --record duckdb_writes   # write its .result; read it before committing
 ```
 
