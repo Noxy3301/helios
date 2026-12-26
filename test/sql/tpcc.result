@@ -1,0 +1,54 @@
+CREATE TABLE stock (s_w_id INT, s_i_id INT, s_quantity INT, PRIMARY KEY (s_w_id, s_i_id));
+CREATE TABLE new_order (no_w_id INT, no_d_id INT, no_o_id INT, PRIMARY KEY (no_w_id, no_d_id, no_o_id));
+CREATE TABLE oorder (o_w_id INT, o_d_id INT, o_id INT, o_c_id INT, o_carrier_id INT, PRIMARY KEY (o_w_id, o_d_id, o_id));
+CREATE TABLE order_line (ol_w_id INT, ol_d_id INT, ol_o_id INT, ol_number INT, ol_i_id INT, ol_delivery_d DATETIME, ol_amount DECIMAL(6,2), PRIMARY KEY (ol_w_id, ol_d_id, ol_o_id, ol_number));
+CREATE TABLE customer (c_w_id INT, c_d_id INT, c_id INT, c_balance DECIMAL(12,2), c_delivery_cnt INT, PRIMARY KEY (c_w_id, c_d_id, c_id));
+INSERT INTO stock VALUES (1, 1, 5), (1, 2, 50), (1, 3, 9), (1, 4, 1), (1, 5, 10), (2, 2, 1);
+INSERT INTO new_order VALUES (1, 1, 31), (1, 1, 30), (1, 2, 29);
+INSERT INTO oorder VALUES (1, 1, 30, 7, NULL), (1, 1, 31, 8, NULL), (1, 2, 29, 7, NULL);
+INSERT INTO order_line VALUES (1, 1, 11, 1, 4, NULL, 1), (1, 1, 12, 1, 3, NULL, 1),
+(1, 1, 30, 1, 1, NULL, 16), (1, 1, 30, 2, 2, NULL, 17.5), (1, 1, 30, 3, 1, NULL, 18),
+(1, 1, 31, 1, 5, NULL, 1), (1, 1, 32, 1, 4, NULL, 1), (1, 2, 29, 1, 4, NULL, 1);
+INSERT INTO customer VALUES (1, 1, 7, 10, 3), (1, 1, 8, 10, 3), (1, 2, 7, 10, 3);
+SELECT COUNT(DISTINCT s_i_id) FROM order_line, stock WHERE ol_w_id = 1 AND ol_d_id = 1 AND ol_o_id < 32 AND ol_o_id >= 12 AND s_w_id = 1 AND s_i_id = ol_i_id AND s_quantity < 10;
+COUNT(DISTINCT s_i_id)
+2
+BEGIN;
+SELECT no_o_id FROM new_order WHERE no_w_id = 1 AND no_d_id = 1 ORDER BY no_o_id LIMIT 1 FOR UPDATE;
+no_o_id
+30
+DELETE FROM new_order WHERE no_o_id = 30 AND no_d_id = 1 AND no_w_id = 1;
+SELECT o_c_id FROM oorder WHERE o_id = 30 AND o_d_id = 1 AND o_w_id = 1;
+o_c_id
+7
+UPDATE oorder SET o_carrier_id = 5 WHERE o_id = 30 AND o_d_id = 1 AND o_w_id = 1;
+UPDATE order_line SET ol_delivery_d = '2026-01-02 03:04:05' WHERE ol_o_id = 30 AND ol_d_id = 1 AND ol_w_id = 1;
+SELECT SUM(ol_amount) FROM order_line WHERE ol_o_id = 30 AND ol_d_id = 1 AND ol_w_id = 1;
+SUM(ol_amount)
+51.50
+UPDATE customer SET c_balance = c_balance + 51.5, c_delivery_cnt = c_delivery_cnt + 1 WHERE c_w_id = 1 AND c_d_id = 1 AND c_id = 7;
+COMMIT;
+SELECT * FROM new_order ORDER BY 1, 2, 3;
+no_w_id	no_d_id	no_o_id
+1	1	31
+1	2	29
+SELECT * FROM oorder ORDER BY 1, 2, 3;
+o_w_id	o_d_id	o_id	o_c_id	o_carrier_id
+1	1	30	7	5
+1	1	31	8	NULL
+1	2	29	7	NULL
+SELECT ol_d_id, ol_o_id, ol_number, ol_delivery_d FROM order_line ORDER BY 1, 2, 3;
+ol_d_id	ol_o_id	ol_number	ol_delivery_d
+1	11	1	NULL
+1	12	1	NULL
+1	30	1	2026-01-02 03:04:05
+1	30	2	2026-01-02 03:04:05
+1	30	3	2026-01-02 03:04:05
+1	31	1	NULL
+1	32	1	NULL
+2	29	1	NULL
+SELECT * FROM customer ORDER BY 1, 2, 3;
+c_w_id	c_d_id	c_id	c_balance	c_delivery_cnt
+1	1	7	61.50	4
+1	1	8	10.00	3
+1	2	7	10.00	3
