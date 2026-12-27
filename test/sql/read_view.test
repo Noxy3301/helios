@@ -1,0 +1,58 @@
+# A DuckDB query returns the rows of one moment while another session commits.
+# A debug sync point stops the server between two steps until it is released.
+let $wait = timeout 20 head -c 1 ../../helios_data/logs/sync_point.arrived > /dev/null;
+let $release = printf rrrrrrrr > ../../helios_data/logs/sync_point.release;
+CREATE TABLE t1 (id INT PRIMARY KEY, a VARCHAR(5), b INT NOT NULL, c VARCHAR(5));
+CREATE TABLE t2 LIKE t1;
+INSERT INTO t1 VALUES (1, 'x', 1, ''), (2, '', 2, NULL), (3, NULL, 3, 'z');
+INSERT INTO t2 SELECT * FROM t1;
+--let $t = t1
+--source include/offload.inc
+--let $t = t2
+--source include/offload.inc
+
+# The commit lands after the reader fixed its moment: before the scan (2), or
+# after the scan looked for saved old rows and before it reads the table (1).
+let $i = 2;
+while ($i)
+{
+  let $point = `SELECT ELT($i, 'OLAP_SCAN_BEFORE_CHUNK', 'PAX_VIEW_AFTER_FENCE')`;
+  --exec HELIOS_DEBUG_SYNC_$point=arrive_and_wait:8:9 include/restart_storage.sh
+  --connect (writer$i, 127.0.0.1, root, , read_view, 3307)
+  --connect (reader$i, 127.0.0.1, root, , read_view, 3307)
+  SET use_secondary_engine = FORCED;
+  --send_eval SELECT id, a, b, c FROM t$i ORDER BY id
+  --exec $wait
+  --connection writer$i
+  BEGIN;
+  eval UPDATE t$i SET a = NULL, c = 'new' WHERE id = 1;
+  eval DELETE FROM t$i WHERE id = 2;
+  eval INSERT INTO t$i VALUES (4, 'new', 4, 'new');
+  COMMIT;
+  --exec $release
+  --connection reader$i
+  --reap
+  eval SELECT id, a, b, c FROM t$i ORDER BY id;
+  dec $i;
+}
+
+# The commit stops between two of its rows: the reader waits for the rest. Under
+# Sync it would also wait for the log, which hides a missing wait.
+--exec HELIOS_DEBUG_SYNC_SILO_COMMIT_BETWEEN_ROW_INSTALLS=arrive_and_wait:8:9 include/restart_storage.sh
+--connect (writer, 127.0.0.1, root, , read_view, 3307)
+--connect (reader, 127.0.0.1, root, , read_view, 3307)
+SET use_secondary_engine = FORCED;
+SET GLOBAL helios_commit_durability = 'async';
+--connection writer
+--send UPDATE t1 SET b = b + 10
+--exec $wait
+--connection reader
+--send SELECT id, b FROM t1 ORDER BY id
+--sleep 0.5
+--exec $release
+--connection writer
+--reap
+--connection reader
+--reap
+--exec include/restart_storage.sh
+SET GLOBAL helios_commit_durability = 'sync';

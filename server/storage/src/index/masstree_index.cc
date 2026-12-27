@@ -14,7 +14,6 @@
 #include <utility>
 #include <vector>
 
-#include "util/debug_sync.h"
 
 // Keep this order: compiler.hh needs the macros from config.h.
 // clang-format off
@@ -224,7 +223,6 @@ struct MasstreeIndex::Impl {
       return false;
     }
     // Readers wait on the lock bit until we publish retired_tid below.
-    HELIOS_DEBUG_SYNC("reaper.purge_locked_window");
     // Change the old item's TID word after unlinking it; RCU keeps it alive for
     // readers that still hold its pointer.
     lp.finish(-1, *tls_ti);

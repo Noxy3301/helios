@@ -57,8 +57,11 @@ def run_tests(test_files):
   scripts = [f for f in test_files if f not in sql_files]
   if sql_files:
     if restart_services():
-      failed = [f for f in sql_files if run_sql_file(f) != 0]
-      exit_value = 1 if failed else 0
+      for f in sql_files:
+        if run_sql_file(f) != 0:
+          exit_value = 1
+          # A failed file can leave the server stopped, or held at a sync point.
+          restart_services()
     else:
       exit_value = 1
   for f in scripts:
