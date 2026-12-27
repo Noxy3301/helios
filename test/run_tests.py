@@ -65,12 +65,7 @@ def run_tests(test_files):
     if not restart_services():
       exit_value = 1
       break
-    # TPC-C tests take --host/--port; the core tests connect from the env.
-    if "/tpc-c/" in f:
-      ret = os.system(f"python3 {f} --host {SERVER_HOST} --port {MYSQLD_PORT}")
-    else:
-      ret = os.system(f"python3 {f}")
-    if ret != 0:
+    if os.system(f"python3 {f}") != 0:
       exit_value = 1
   os.system(f"./scripts/stop_mysql.sh {QUIET}")
   os.system(f"./scripts/stop_server.sh {QUIET}")
@@ -78,7 +73,7 @@ def run_tests(test_files):
 
 def find_test(name):
   """Return the test a path or a bare name, with or without its suffix, stands for."""
-  for directory in ("", "test/sql", "test/pytest", "test/pytest/tpc-c"):
+  for directory in ("", "test/sql", "test/pytest"):
     for suffix in ("", ".test", ".py"):
       path = os.path.join(directory, name + suffix)
       if os.path.isfile(path):

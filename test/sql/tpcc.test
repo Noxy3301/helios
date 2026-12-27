@@ -1,20 +1,29 @@
-# The statements of TPC-C Stock-Level and Delivery, on the columns they use.
-CREATE TABLE stock (s_w_id INT, s_i_id INT, s_quantity INT, PRIMARY KEY (s_w_id, s_i_id));
+# The statements of the five TPC-C transactions, on a subset of their columns.
+CREATE TABLE warehouse (w_id INT PRIMARY KEY, w_ytd DECIMAL(12,2) NOT NULL, w_tax DECIMAL(4,4) NOT NULL, w_name VARCHAR(10) NOT NULL);
+CREATE TABLE district (d_w_id INT, d_id INT, d_ytd DECIMAL(12,2) NOT NULL, d_tax DECIMAL(4,4) NOT NULL, d_next_o_id INT NOT NULL, d_name VARCHAR(10) NOT NULL, PRIMARY KEY (d_w_id, d_id));
+CREATE TABLE customer (c_w_id INT, c_d_id INT, c_id INT, c_discount DECIMAL(4,4) NOT NULL, c_credit CHAR(2) NOT NULL, c_last VARCHAR(16) NOT NULL, c_first VARCHAR(16) NOT NULL, c_balance DECIMAL(12,2) NOT NULL, c_ytd_payment FLOAT NOT NULL, c_payment_cnt INT NOT NULL, c_delivery_cnt INT NOT NULL, c_data VARCHAR(500) NOT NULL, PRIMARY KEY (c_w_id, c_d_id, c_id), KEY name (c_w_id, c_d_id, c_last, c_first));
+CREATE TABLE history (h_c_id INT NOT NULL, h_c_d_id INT NOT NULL, h_c_w_id INT NOT NULL, h_d_id INT NOT NULL, h_w_id INT NOT NULL, h_date TIMESTAMP NOT NULL, h_amount DECIMAL(6,2) NOT NULL, h_data VARCHAR(24) NOT NULL);
+CREATE TABLE item (i_id INT PRIMARY KEY, i_name VARCHAR(24) NOT NULL, i_price DECIMAL(5,2) NOT NULL, i_data VARCHAR(50) NOT NULL);
+CREATE TABLE stock (s_w_id INT, s_i_id INT, s_quantity INT NOT NULL, s_ytd DECIMAL(8,2) NOT NULL, s_order_cnt INT NOT NULL, s_remote_cnt INT NOT NULL, s_dist_01 CHAR(24) NOT NULL, PRIMARY KEY (s_w_id, s_i_id));
 CREATE TABLE new_order (no_w_id INT, no_d_id INT, no_o_id INT, PRIMARY KEY (no_w_id, no_d_id, no_o_id));
-CREATE TABLE oorder (o_w_id INT, o_d_id INT, o_id INT, o_c_id INT, o_carrier_id INT, PRIMARY KEY (o_w_id, o_d_id, o_id));
-CREATE TABLE order_line (ol_w_id INT, ol_d_id INT, ol_o_id INT, ol_number INT, ol_i_id INT, ol_delivery_d DATETIME, ol_amount DECIMAL(6,2), PRIMARY KEY (ol_w_id, ol_d_id, ol_o_id, ol_number));
-CREATE TABLE customer (c_w_id INT, c_d_id INT, c_id INT, c_balance DECIMAL(12,2), c_delivery_cnt INT, PRIMARY KEY (c_w_id, c_d_id, c_id));
-INSERT INTO stock VALUES (1, 1, 5), (1, 2, 50), (1, 3, 9), (1, 4, 1), (1, 5, 10), (2, 2, 1);
+CREATE TABLE oorder (o_w_id INT, o_d_id INT, o_id INT, o_c_id INT NOT NULL, o_carrier_id INT, o_ol_cnt INT NOT NULL, o_all_local INT NOT NULL, o_entry_d TIMESTAMP NOT NULL, PRIMARY KEY (o_w_id, o_d_id, o_id), UNIQUE KEY customer (o_w_id, o_d_id, o_c_id, o_id));
+CREATE TABLE order_line (ol_w_id INT, ol_d_id INT, ol_o_id INT, ol_number INT, ol_i_id INT NOT NULL, ol_delivery_d TIMESTAMP NULL, ol_amount DECIMAL(6,2) NOT NULL, ol_supply_w_id INT NOT NULL, ol_quantity INT NOT NULL, ol_dist_info CHAR(24) NOT NULL, PRIMARY KEY (ol_w_id, ol_d_id, ol_o_id, ol_number));
+INSERT INTO warehouse VALUES (1, 300, 0.07, 'w1'), (2, 300, 0.08, 'w2');
+INSERT INTO district VALUES (1, 1, 30, 0.05, 33, 'd1'), (1, 2, 30, 0.06, 30, 'd2');
+INSERT INTO customer VALUES (1, 1, 7, 0.1, 'GC', 'BAR', 'CAROL', 10, 10, 1, 3, 'seven'), (1, 1, 8, 0.2, 'BC', 'BAR', 'ALICE', 10, 10, 1, 3, 'eight'),
+  (1, 1, 9, 0.3, 'GC', 'BAR', 'BETTY', 10, 10, 1, 3, 'nine'), (1, 1, 6, 0, 'GC', 'BARB', 'AL', 10, 10, 1, 3, 'six'), (1, 2, 7, 0, 'GC', 'BAR', 'BOB', 10, 10, 1, 3, 'other');
+INSERT INTO item VALUES (1, 'i1', 1.5, 'a'), (2, 'i2', 20, 'b'), (3, 'i3', 3, 'c'), (4, 'i4', 4, 'd'), (5, 'i5', 5, 'e');
+INSERT INTO stock VALUES (1, 1, 5, 0, 0, 0, 's1'), (1, 2, 50, 0, 0, 0, 's2'), (1, 3, 9, 0, 0, 0, 's3'), (1, 4, 1, 0, 0, 0, 's4'), (1, 5, 10, 0, 0, 0, 's5'), (2, 2, 11, 0, 0, 0, 't2');
 INSERT INTO new_order VALUES (1, 1, 31), (1, 1, 30), (1, 2, 29);
-INSERT INTO oorder VALUES (1, 1, 30, 7, NULL), (1, 1, 31, 8, NULL), (1, 2, 29, 7, NULL);
-INSERT INTO order_line VALUES (1, 1, 11, 1, 4, NULL, 1), (1, 1, 12, 1, 3, NULL, 1),
-  (1, 1, 30, 1, 1, NULL, 16), (1, 1, 30, 2, 2, NULL, 17.5), (1, 1, 30, 3, 1, NULL, 18),
-  (1, 1, 31, 1, 5, NULL, 1), (1, 1, 32, 1, 4, NULL, 1), (1, 2, 29, 1, 4, NULL, 1);
-INSERT INTO customer VALUES (1, 1, 7, 10, 3), (1, 1, 8, 10, 3), (1, 2, 7, 10, 3);
+INSERT INTO oorder VALUES (1, 1, 30, 7, NULL, 3, 1, '2026-01-01'), (1, 1, 31, 8, NULL, 1, 1, '2026-01-01'), (1, 2, 29, 7, NULL, 1, 1, '2026-01-01');
+INSERT INTO order_line VALUES (1, 1, 11, 1, 4, NULL, 1, 1, 5, ''), (1, 1, 12, 1, 3, NULL, 1, 1, 5, ''),
+  (1, 1, 30, 1, 1, NULL, 16, 1, 5, ''), (1, 1, 30, 2, 2, NULL, 17.5, 1, 5, ''), (1, 1, 30, 3, 1, NULL, 18, 1, 5, ''),
+  (1, 1, 31, 1, 5, NULL, 1, 1, 5, ''), (1, 1, 32, 1, 4, NULL, 1, 1, 5, ''), (1, 2, 29, 1, 4, NULL, 1, 1, 5, '');
 
-# Items 1 and 3 are low: item 4 is outside the 20 orders, 5 is at the threshold.
+# Stock-Level. Items 1 and 3 are low: item 4 is outside the 20 orders, 5 is at the threshold.
 SELECT COUNT(DISTINCT s_i_id) FROM order_line, stock WHERE ol_w_id = 1 AND ol_d_id = 1 AND ol_o_id < 32 AND ol_o_id >= 12 AND s_w_id = 1 AND s_i_id = ol_i_id AND s_quantity < 10;
 
+# Delivery of order 30.
 BEGIN;
 SELECT no_o_id FROM new_order WHERE no_w_id = 1 AND no_d_id = 1 ORDER BY no_o_id LIMIT 1 FOR UPDATE;
 DELETE FROM new_order WHERE no_o_id = 30 AND no_d_id = 1 AND no_w_id = 1;
@@ -24,7 +33,59 @@ UPDATE order_line SET ol_delivery_d = '2026-01-02 03:04:05' WHERE ol_o_id = 30 A
 SELECT SUM(ol_amount) FROM order_line WHERE ol_o_id = 30 AND ol_d_id = 1 AND ol_w_id = 1;
 UPDATE customer SET c_balance = c_balance + 51.5, c_delivery_cnt = c_delivery_cnt + 1 WHERE c_w_id = 1 AND c_d_id = 1 AND c_id = 7;
 COMMIT;
+
+# New-Order 33 for customer 8: one local and one remote line.
+BEGIN;
+SELECT c_discount, c_last, c_credit FROM customer WHERE c_w_id = 1 AND c_d_id = 1 AND c_id = 8;
+SELECT w_tax FROM warehouse WHERE w_id = 1;
+SELECT d_next_o_id, d_tax FROM district WHERE d_w_id = 1 AND d_id = 1 FOR UPDATE;
+UPDATE district SET d_next_o_id = d_next_o_id + 1 WHERE d_w_id = 1 AND d_id = 1;
+INSERT INTO oorder (o_id, o_d_id, o_w_id, o_c_id, o_entry_d, o_ol_cnt, o_all_local) VALUES (33, 1, 1, 8, '2026-01-03', 2, 0);
+INSERT INTO new_order (no_o_id, no_d_id, no_w_id) VALUES (33, 1, 1);
+SELECT i_price, i_name, i_data FROM item WHERE i_id = 3;
+SELECT s_quantity, s_dist_01 FROM stock WHERE s_i_id = 3 AND s_w_id = 1 FOR UPDATE;
+SELECT i_price, i_name, i_data FROM item WHERE i_id = 2;
+SELECT s_quantity, s_dist_01 FROM stock WHERE s_i_id = 2 AND s_w_id = 2 FOR UPDATE;
+INSERT INTO order_line (ol_o_id, ol_d_id, ol_w_id, ol_number, ol_i_id, ol_supply_w_id, ol_quantity, ol_amount, ol_dist_info) VALUES (33, 1, 1, 1, 3, 1, 4, 12, 's3'), (33, 1, 1, 2, 2, 2, 1, 20, 't2');
+UPDATE stock SET s_quantity = 96, s_ytd = s_ytd + 4, s_order_cnt = s_order_cnt + 1, s_remote_cnt = s_remote_cnt + 0 WHERE s_i_id = 3 AND s_w_id = 1;
+UPDATE stock SET s_quantity = 10, s_ytd = s_ytd + 1, s_order_cnt = s_order_cnt + 1, s_remote_cnt = s_remote_cnt + 1 WHERE s_i_id = 2 AND s_w_id = 2;
+COMMIT;
+
+# New-Order 34 names an item that does not exist and rolls back.
+BEGIN;
+UPDATE district SET d_next_o_id = d_next_o_id + 1 WHERE d_w_id = 1 AND d_id = 1;
+INSERT INTO oorder (o_id, o_d_id, o_w_id, o_c_id, o_entry_d, o_ol_cnt, o_all_local) VALUES (34, 1, 1, 7, '2026-01-04', 1, 1);
+INSERT INTO new_order (no_o_id, no_d_id, no_w_id) VALUES (34, 1, 1);
+SELECT i_price, i_name, i_data FROM item WHERE i_id = 99;
+ROLLBACK;
+
+# Payment by the middle customer of a last name, then by the id of one with bad credit.
+BEGIN;
+UPDATE warehouse SET w_ytd = w_ytd + 100.25 WHERE w_id = 1;
+SELECT w_name FROM warehouse WHERE w_id = 1;
+UPDATE district SET d_ytd = d_ytd + 100.25 WHERE d_w_id = 1 AND d_id = 1;
+SELECT d_name FROM district WHERE d_w_id = 1 AND d_id = 1;
+SELECT c_first, c_id, c_credit, c_balance, c_ytd_payment, c_payment_cnt FROM customer WHERE c_w_id = 1 AND c_d_id = 1 AND c_last = 'BAR' ORDER BY c_first;
+UPDATE customer SET c_balance = -90.25, c_ytd_payment = 110.25, c_payment_cnt = 2 WHERE c_w_id = 1 AND c_d_id = 1 AND c_id = 9;
+INSERT INTO history (h_c_d_id, h_c_w_id, h_c_id, h_d_id, h_w_id, h_date, h_amount, h_data) VALUES (1, 1, 9, 1, 1, '2026-01-05', 100.25, 'w1    d1');
+COMMIT;
+BEGIN;
+SELECT c_last, c_credit, c_balance, c_ytd_payment, c_payment_cnt FROM customer WHERE c_w_id = 1 AND c_d_id = 1 AND c_id = 8;
+SELECT c_data FROM customer WHERE c_w_id = 1 AND c_d_id = 1 AND c_id = 8;
+UPDATE customer SET c_balance = 5, c_ytd_payment = 15, c_payment_cnt = 2, c_data = '8 1 1 1 1 5.00 | eight' WHERE c_w_id = 1 AND c_d_id = 1 AND c_id = 8;
+INSERT INTO history (h_c_d_id, h_c_w_id, h_c_id, h_d_id, h_w_id, h_date, h_amount, h_data) VALUES (1, 1, 8, 1, 1, '2026-01-06', 5, 'w1    d1');
+COMMIT;
+
+# Order-Status: the last order of customer 8 is 33, of customer 7 still 30.
+SELECT o_id, o_carrier_id, o_entry_d FROM oorder WHERE o_w_id = 1 AND o_d_id = 1 AND o_c_id = 8 ORDER BY o_id DESC LIMIT 1;
+SELECT ol_i_id, ol_supply_w_id, ol_quantity, ol_amount, ol_delivery_d FROM order_line WHERE ol_o_id = 33 AND ol_d_id = 1 AND ol_w_id = 1;
+SELECT o_id, o_carrier_id, o_entry_d FROM oorder WHERE o_w_id = 1 AND o_d_id = 1 AND o_c_id = 7 ORDER BY o_id DESC LIMIT 1;
+
+SELECT * FROM warehouse ORDER BY 1;
+SELECT * FROM district ORDER BY 1, 2;
+SELECT * FROM customer ORDER BY 1, 2, 3;
+SELECT * FROM history ORDER BY h_date;
+SELECT * FROM stock ORDER BY 1, 2;
 SELECT * FROM new_order ORDER BY 1, 2, 3;
 SELECT * FROM oorder ORDER BY 1, 2, 3;
-SELECT ol_d_id, ol_o_id, ol_number, ol_delivery_d FROM order_line ORDER BY 1, 2, 3;
-SELECT * FROM customer ORDER BY 1, 2, 3;
+SELECT * FROM order_line ORDER BY 1, 2, 3, 4;
