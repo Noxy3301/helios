@@ -30,31 +30,12 @@ const std::vector<FieldType> kTypes{FieldType::kUntyped, FieldType::kInt32,
                                     FieldType::kDecimal64};
 const std::vector<int8_t> kScales{0, 0, 2};
 
-// Row bytes of short fields: field 0 is the null flags, and an empty field is
-// the empty marker.
-std::string Pack(const std::vector<std::string> &fields) {
-  std::string row;
-  for (const auto &field : fields) {
-    if (field.empty()) {
-      row.push_back('\xFF');
-      continue;
-    }
-    row.push_back('\1');
-    row.push_back(static_cast<char>(field.size()));
-    row.append(field);
-  }
-  return row;
-}
-
-// A typed column's cell: the value's little-endian bytes.
-template <typename T>
-std::string Cell(T value) {
-  return std::string(reinterpret_cast<const char *>(&value), sizeof(value));
-}
+using TestHelper::Cell;
+using TestHelper::PackRow;
 
 // The two payloads under no NULL flag.
 std::string Fields(std::string_view integer, std::string_view decimal) {
-  return Pack(
+  return PackRow(
       {std::string(1, '\0'), std::string(integer), std::string(decimal)});
 }
 
@@ -300,12 +281,12 @@ TEST_F(PaxRecoveryTest, TypedCellsSurviveCommitAndRecovery) {
   const std::vector<int8_t> scales{0, 0, 0, 0, 4};
   const std::string no_nulls(1, '\0');
   const auto low =
-      Pack({no_nulls, Cell<int32_t>(INT32_MIN), Cell<int64_t>(INT64_MIN),
+      PackRow({no_nulls, Cell<int32_t>(INT32_MIN), Cell<int64_t>(INT64_MIN),
             Cell<int32_t>(10000101), Cell<int64_t>(-1)});
   const auto high =
-      Pack({no_nulls, Cell<int32_t>(INT32_MAX), Cell<int64_t>(INT64_MAX),
+      PackRow({no_nulls, Cell<int32_t>(INT32_MAX), Cell<int64_t>(INT64_MAX),
             Cell<int32_t>(99991231), Cell<int64_t>(999999999999999)});
-  const auto nulls = Pack({std::string(1, '\x0f'), "", "", "", ""});
+  const auto nulls = PackRow({std::string(1, '\x0f'), "", "", "", ""});
   {
     Database db(config_);
     ASSERT_TRUE(db.CreateTable("t"));

@@ -4,7 +4,6 @@
  * and which it outlives.
  */
 
-#include <filesystem>
 #include <memory>
 #include <optional>
 #include <string>
@@ -26,22 +25,12 @@ constexpr const char *kKey = "k";
 // leaves out field 0, which Commit checks for every masked read.
 constexpr uint64_t kReadsA = 0b010;
 
-void pack_field(std::string &out, std::string_view payload) {
-  if (payload.empty()) {
-    out.push_back(static_cast<char>(0xFF));
-    return;
-  }
-  out.push_back(1);
-  out.push_back(static_cast<char>(payload.size()));
-  out.append(payload);
-}
-
 std::string make_row(std::string_view a, std::string_view b,
                      std::string_view null_flags = std::string_view("\0", 1)) {
   std::string row;
-  pack_field(row, null_flags);
-  pack_field(row, a);
-  pack_field(row, b);
+  TestHelper::pack_field(row, null_flags);
+  TestHelper::pack_field(row, a);
+  TestHelper::pack_field(row, b);
   return row;
 }
 
@@ -77,17 +66,14 @@ bool commit_read(helios::storage::Database &db, uint64_t tid, uint64_t mask,
 class ColumnValidationTest : public ::testing::Test {
  protected:
   void SetUp() override {
-    config_.work_dir = "./helios_column_validation_test_logs";
-    config_.wal_segment_bytes = 1u << 20;
-    std::filesystem::remove_all(config_.work_dir);
-    db_ = std::make_unique<helios::storage::Database>(config_);
+    db_ = std::make_unique<helios::storage::Database>(dir_.config());
     ASSERT_TRUE(db_->CreateTable(kTable));
     ASSERT_TRUE(db_->InstallPaxSchema(kTable, {1, 16, 16}));
     db_->ReleaseThreadEpoch();
     put(*db_, kKey, make_row("a0", "b0"));
   }
 
-  helios::storage::Config config_;
+  TestHelper::TempDir dir_;
   std::unique_ptr<helios::storage::Database> db_;
 };
 

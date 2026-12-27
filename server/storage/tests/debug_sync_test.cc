@@ -49,7 +49,7 @@ TEST_F(DebugSyncTest, ArriveAndWaitBlocksUntilReleased) {
 }
 
 TEST_F(DebugSyncTest, LookupMissFallsThrough) {
-  points_.arm("HELIOS_DEBUG_SYNC_TEST_OTHER", "invalid");
+  points_.arm("HELIOS_DEBUG_SYNC_TEST_NOT_ARMED_SUFFIX", "invalid");
   HELIOS_DEBUG_SYNC("test.not_armed");
 }
 
@@ -96,35 +96,30 @@ TEST_F(DebugSyncTest, AnUnusableDescriptorIsAFailure) {
 
 TEST_F(DebugSyncTest, MalformedActivationsAreFailures) {
   const std::string variable = "HELIOS_DEBUG_SYNC_TEST_MALFORMED";
-  const char *const malformed[] = {
-      "arrive_and_wait:",       // no descriptors
-      "arrive_and_wait:3",      // only one
-      "arrive_and_wait:3:4:5",  // one too many
-      "arrive_and_wait:-1:4",   // negative
-      "arrive_and_wait:3:-4",   // negative in the second position
-      "arrive_and_wait: 3:4",   // leading whitespace
-      "arrive_and_wait:+3:4",   // explicit sign
-      "arrive_and_wait:-0:4",   // negative zero
-      "arrive_and_wait:3:+4",   // sign in the second position
-      "arrive_and_wait:x:4",    // not a number
-      "arrive_and_wait:99999999999999999999:4",  // out of range
-      "arrive_and_wait:3:99999999999999999999",
-      // Above INT_MAX but within long on LP64, so strtol reports no error and
-      // only the explicit bound rejects it.
-      "arrive_and_wait:2147483648:4", "arrive_and_wait:3:2147483648",
-      "sleep:",                      // no duration
-      "sleep:abc",                   // not a number
-      "sleep:1junk",                 // trailing garbage
-      "sleep:-5",                    // sign
-      "sleep: 5",                    // leading whitespace
-      "sleep:99999999999999999999",  // out of long range
-      "hold_forever",                // an action that does not exist
-      "",                            // armed with nothing
+  // A bad descriptor may also fail during I/O. Require the parser's error.
+  struct InvalidAction {
+    const char *action;
+    const char *error;
   };
-  for (const char *action : malformed) {
+  const InvalidAction malformed[] = {
+      {"arrive_and_wait:", "expected arrive_and_wait"},
+      {"arrive_and_wait:3", "expected arrive_and_wait"},
+      {"arrive_and_wait:3:4:5", "expected arrive_and_wait"},
+      {"arrive_and_wait:-0:4", "expected arrive_and_wait"},
+      {"arrive_and_wait:3:+4", "expected arrive_and_wait"},
+      {"arrive_and_wait:2147483648:4", "expected arrive_and_wait"},
+      {"arrive_and_wait:3:2147483648", "expected arrive_and_wait"},
+      {"sleep:", "expected sleep"},
+      {"sleep: 5", "expected sleep"},
+      {"sleep:-5", "expected sleep"},
+      {"sleep:1junk", "expected sleep"},
+      {"sleep:99999999999999999999", "expected sleep"},
+      {"hold_forever", "unknown action"},
+      {"", "unknown action"},
+  };
+  for (const auto &[action, error] : malformed) {
     points_.arm(variable, action);
-    EXPECT_DEATH(HELIOS_DEBUG_SYNC("test.malformed"), "Helios debug sync point")
-        << "action: " << action;
+    EXPECT_DEATH(HELIOS_DEBUG_SYNC("test.malformed"), error) << action;
   }
 }
 

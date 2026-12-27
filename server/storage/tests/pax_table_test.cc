@@ -18,6 +18,7 @@
 #include "index/index_record.h"
 #include "pax/epoch_image_buffer.h"
 #include "pax/table.h"
+#include "row_format.h"
 #include "util/epoch_framework.h"
 
 namespace {
@@ -26,33 +27,8 @@ using helios::storage::pax::FieldType;
 using helios::storage::pax::PaxGroup;
 using helios::storage::pax::TableSchema;
 
-// One field in row format: the length-prefix width, the little-endian length
-// and the payload, or the empty marker.
-void PackField(std::string &out, std::string_view payload) {
-  if (payload.empty()) {
-    out.push_back(static_cast<char>(0xFF));
-    return;
-  }
-  uint32_t prefix = 0;
-  for (size_t len = payload.size(); len > 0; len /= 256) prefix++;
-  out.push_back(static_cast<char>(prefix));
-  for (uint32_t i = 0; i < prefix; i++) {
-    out.push_back(static_cast<char>((payload.size() >> (8 * i)) & 0xFF));
-  }
-  out.append(payload);
-}
-
-std::string PackRow(const std::vector<std::string> &fields) {
-  std::string row;
-  for (const auto &field : fields) PackField(row, field);
-  return row;
-}
-
-// A typed column's cell: the value's little-endian bytes.
-template <typename T>
-std::string Cell(T value) {
-  return std::string(reinterpret_cast<const char *>(&value), sizeof(value));
-}
+using TestHelper::Cell;
+using TestHelper::PackRow;
 
 bool Scatter(PaxGroup &group, uint32_t slot, const std::string &row) {
   helios::storage::pax::Row unpacked;

@@ -7,7 +7,6 @@
 #include <gtest/gtest.h>
 
 #include <cstdint>
-#include <filesystem>
 #include <string>
 #include <string_view>
 #include <functional>
@@ -22,14 +21,6 @@
 namespace {
 
 constexpr const char *kTable = "stats";
-
-helios::storage::Config MakeConfig() {
-  helios::storage::Config config;
-  config.work_dir = "./helios_stats_test_logs";
-  config.wal_segment_bytes = 1u << 20;
-  std::filesystem::remove_all(config.work_dir);
-  return config;
-}
 
 // Commits without waiting for durability: the scanning thread below holds its
 // epoch, which a Sync commit would wait for.
@@ -75,8 +66,8 @@ bool two_byte_parts(std::string_view key, uint32_t num_parts, size_t *ends) {
 // first one did not. The final cumulative count must be the one the second
 // walk reached.
 TEST(StatsTest, CountsRiseWhenARowArrivesBetweenTheWalks) {
-  auto config = MakeConfig();
-  helios::storage::Database db(config);
+  TestHelper::TempDir dir;
+  helios::storage::Database db(dir.config());
   ASSERT_TRUE(TestHelper::CreateTable(db, kTable));
   ASSERT_TRUE(WriteAsync(db, "a", "one"));
   ASSERT_TRUE(WriteAsync(db, "c", "three"));
@@ -101,8 +92,8 @@ TEST(StatsTest, CountsRiseWhenARowArrivesBetweenTheWalks) {
 // A value's many rows are one distinct value, and the histogram weighs each
 // row once.
 TEST(StatsTest, NdvCountsValuesNotRows) {
-  auto config = MakeConfig();
-  helios::storage::Database db(config);
+  TestHelper::TempDir dir;
+  helios::storage::Database db(dir.config());
   ASSERT_TRUE(TestHelper::CreateTable(db, kTable));
   ASSERT_TRUE(db.CreateSecondaryIndex(kTable, "idx",
                                       helios::storage::IndexConstraint::kNone));

@@ -20,6 +20,7 @@
 #include "helios/read.h"
 
 #include "gtest/gtest.h"
+#include "row_format.h"
 #include "temp_dir.h"
 
 // Drives the read and commit API the way the query layer does: observe, then
@@ -105,16 +106,7 @@ inline bool Feed(helios::storage::silo::Transaction &tx,
 // complete row format through CommitRows/WriteRow/ReadRow instead.
 inline std::string Row(std::string_view value) {
   std::string row("\1\1\0", 3);
-  if (value.empty()) {
-    row.push_back(static_cast<char>(0xff));
-    return row;
-  }
-  size_t width = 0;
-  for (size_t n = value.size(); n != 0; n >>= 8) ++width;
-  row.push_back(static_cast<char>(width));
-  for (size_t i = 0; i < width; ++i)
-    row.push_back(static_cast<char>((value.size() >> (i * 8)) & 0xff));
-  row.append(value);
+  pack_field(row, value);
   return row;
 }
 

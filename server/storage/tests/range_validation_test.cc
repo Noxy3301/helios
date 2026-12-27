@@ -4,7 +4,6 @@
  * it, and which fall outside its row limit.
  */
 
-#include <filesystem>
 #include <string>
 #include <utility>
 #include <vector>
@@ -20,32 +19,6 @@ namespace {
 
 constexpr const char *kTable = "range_validation_test";
 
-helios::storage::Config MakeConfig() {
-  helios::storage::Config config;
-  config.work_dir = "./helios_range_validation_test_logs";
-  config.wal_segment_bytes = 1u << 20;
-  std::filesystem::remove_all(config.work_dir);
-  return config;
-}
-
-bool CommitWrite(helios::storage::Database &db, const std::string &key,
-                 const std::string &value) {
-  std::string reason;
-  const bool committed = TestHelper::CommitRows(
-      db, {}, {{kTable, key, TestHelper::Row(value)}}, {}, {}, reason);
-  EXPECT_TRUE(committed) << "write " << key << " aborted: " << reason;
-  return committed;
-}
-
-bool CommitDelete(helios::storage::Database &db, const std::string &key) {
-  std::string reason;
-  const bool committed = TestHelper::CommitRows(
-      db, {}, {{kTable, key, "", helios::storage::RowOp::kDelete}}, {}, {},
-      reason);
-  EXPECT_TRUE(committed) << "delete " << key << " aborted: " << reason;
-  return committed;
-}
-
 // Scans the range and assembles the range read set a caller submits at commit.
 TestHelper::Range ScanRange(helios::storage::Database &db,
                             const std::string &start_key,
@@ -55,18 +28,14 @@ TestHelper::Range ScanRange(helios::storage::Database &db,
   db.ReleaseThreadEpoch();
   EXPECT_TRUE(scan.ok) << "scan [" << start_key << ", " << end_key << ")";
 
-  TestHelper::Range range;
-  range.table_name = kTable;
-  range.start_key = start_key;
-  range.end_key = end_key;
-  range.row_limit = row_limit;
-  range.reverse_scan = reverse_scan;
-  // A refused scan has no rows for the range read set; returning the empty
-  // range keeps the caller's own expectations from passing on it.
-  if (!scan.ok) return range;
-  range.rows = TestHelper::records(scan.rows);
-  range.visited = TestHelper::records(scan.visited);
-  return range;
+  return {kTable,
+          "",
+          start_key,
+          end_key,
+          row_limit,
+          reverse_scan,
+          TestHelper::records(scan.rows),
+          TestHelper::records(scan.visited)};
 }
 
 std::vector<std::string> keys(const std::vector<TestHelper::Record> &records) {
@@ -80,26 +49,42 @@ bool Revalidate(helios::storage::Database &db, const TestHelper::Range &range,
   return TestHelper::CommitRows(db, {}, {}, {}, {range}, reason);
 }
 
-void SeedRows(helios::storage::Database &db) {
-  for (const char *key : {"k1", "k2", "k3", "k4"}) {
-    ASSERT_TRUE(CommitWrite(db, key, "v"));
+class RangeValidationTest : public ::testing::Test {
+ protected:
+  TestHelper::TempDir dir_;
+  helios::storage::Database db_{dir_.config()};
+  std::string reason_;
+
+  void SetUp() override {
+    ASSERT_TRUE(TestHelper::CreateTable(db_, kTable));
+    // Two commits, so that the rows do not all share one transaction id.
+    ASSERT_TRUE(TestHelper::CommitWrites(
+        db_, {{kTable, "k1", "v"}, {kTable, "k2", "v"}}));
+    ASSERT_TRUE(TestHelper::CommitWrites(
+        db_, {{kTable, "k3", "v"}, {kTable, "k4", "v"}}));
   }
-}
+};
 
 constexpr const char *kIndex = "idx";
 
-// Commits one row and the non-unique index record that indexes it under
-// `secondary_key`.
-bool commit_indexed(helios::storage::Database &db, const std::string &key,
-                    const std::string &secondary_key) {
-  std::string reason;
-  const bool committed = TestHelper::CommitRows(
-      db, {}, {{kTable, key, TestHelper::Row("v")}},
-      {{kTable, kIndex, secondary_key, key}}, {}, reason);
-  EXPECT_TRUE(committed) << "non-unique index record " << key
-                         << " aborted: " << reason;
-  return committed;
-}
+class IndexRangeTest : public RangeValidationTest {
+ protected:
+  void SetUp() override {
+    ASSERT_NO_FATAL_FAILURE(RangeValidationTest::SetUp());
+    ASSERT_TRUE(db_.CreateSecondaryIndex(
+        kTable, kIndex, helios::storage::IndexConstraint::kNone));
+    ASSERT_TRUE(TestHelper::CommitWrites(db_, {},
+                                         {{kTable, kIndex, "v1", "k1"},
+                                          {kTable, kIndex, "v1", "k2"},
+                                          {kTable, kIndex, "v2", "k3"},
+                                          {kTable, kIndex, "v2", "k4"}}));
+  }
+
+  bool insert_between() {
+    return TestHelper::CommitWrites(db_, {{kTable, "k15", "v"}},
+                                    {{kTable, kIndex, "v1", "k15"}});
+  }
+};
 
 // Scans a non-unique index and assembles the range read set a caller
 // submits: the rows by primary key and the records visited.
@@ -113,206 +98,120 @@ TestHelper::Range scan_index_range(helios::storage::Database &db,
   db.ReleaseThreadEpoch();
   EXPECT_TRUE(scan.ok) << "scan [" << start_key << ", " << end_key << ")";
 
-  TestHelper::Range range;
-  range.table_name = kTable;
-  range.index_name = kIndex;
-  range.start_key = start_key;
-  range.end_key = end_key;
-  range.row_limit = row_limit;
-  range.reverse_scan = reverse_scan;
-  for (const auto &row : scan.rows)
+  TestHelper::Range range{
+      kTable,    kIndex,       start_key, end_key,
+      row_limit, reverse_scan, {},        TestHelper::records(scan.visited)};
+  for (const auto &row : scan.rows) {
     range.rows.push_back({row.primary_key, row.tid});
-  range.visited = TestHelper::records(scan.visited);
+  }
   return range;
 }
 
-// Two values with two rows each: (v1, k1), (v1, k2), (v2, k3), (v2, k4).
-void seed_index(helios::storage::Database &db) {
-  ASSERT_TRUE(db.CreateSecondaryIndex(kTable, kIndex,
-                                      helios::storage::IndexConstraint::kNone));
-  for (const auto &[key, secondary_key] :
-       std::vector<std::pair<std::string, std::string>>{
-           {"k1", "v1"}, {"k2", "v1"}, {"k3", "v2"}, {"k4", "v2"}}) {
-    ASSERT_TRUE(commit_indexed(db, key, secondary_key));
-  }
-}
-
-}  // namespace
-
-TEST(RangeValidationTest, AnUnchangedRangeCommits) {
-  auto config = MakeConfig();
-  helios::storage::Database db(config);
-  ASSERT_TRUE(TestHelper::CreateTable(db, kTable));
-  SeedRows(db);
-
-  const auto range = ScanRange(db, "k1", "k5");
+TEST_F(RangeValidationTest, AnUnchangedRangeCommits) {
+  const auto range = ScanRange(db_, "k1", "k5");
   ASSERT_EQ(keys(range.rows),
             (std::vector<std::string>{"k1", "k2", "k3", "k4"}));
 
-  std::string reason;
-  EXPECT_TRUE(Revalidate(db, range, reason)) << reason;
+  EXPECT_TRUE(Revalidate(db_, range, reason_)) << reason_;
 }
 
-TEST(RangeValidationTest, ARowDeletedInsideTheRangeAborts) {
-  auto config = MakeConfig();
-  helios::storage::Database db(config);
-  ASSERT_TRUE(TestHelper::CreateTable(db, kTable));
-  SeedRows(db);
+TEST_F(RangeValidationTest, ARowDeletedInsideTheRangeAborts) {
+  const auto range = ScanRange(db_, "k1", "k5");
+  ASSERT_TRUE(TestHelper::Delete(db_, kTable, "k2"));
 
-  const auto range = ScanRange(db, "k1", "k5");
-  ASSERT_TRUE(CommitDelete(db, "k2"));
-
-  std::string reason;
-  EXPECT_FALSE(Revalidate(db, range, reason));
-  EXPECT_EQ(reason, "primary_range_result_changed");
+  EXPECT_FALSE(Revalidate(db_, range, reason_));
+  EXPECT_EQ(reason_, "primary_range_result_changed");
 }
 
-TEST(RangeValidationTest, ARowDeletedAtTheEndOfTheRangeAborts) {
+TEST_F(RangeValidationTest, ARowDeletedAtTheEndOfTheRangeAborts) {
   // The re-scan reaches k4's tombstone where the scan read the live row.
-  auto config = MakeConfig();
-  helios::storage::Database db(config);
-  ASSERT_TRUE(TestHelper::CreateTable(db, kTable));
-  SeedRows(db);
+  const auto range = ScanRange(db_, "k1", "k5");
+  ASSERT_TRUE(TestHelper::Delete(db_, kTable, "k4"));
 
-  const auto range = ScanRange(db, "k1", "k5");
-  ASSERT_TRUE(CommitDelete(db, "k4"));
-
-  std::string reason;
-  EXPECT_FALSE(Revalidate(db, range, reason));
-  EXPECT_EQ(reason, "primary_range_result_changed");
+  EXPECT_FALSE(Revalidate(db_, range, reason_));
+  EXPECT_EQ(reason_, "primary_range_result_changed");
 }
 
-TEST(RangeValidationTest, ARowInsertedInsideTheRangeAborts) {
-  auto config = MakeConfig();
-  helios::storage::Database db(config);
-  ASSERT_TRUE(TestHelper::CreateTable(db, kTable));
-  SeedRows(db);
+TEST_F(RangeValidationTest, ARowInsertedInsideTheRangeAborts) {
+  const auto range = ScanRange(db_, "k1", "k5");
+  ASSERT_TRUE(TestHelper::Write(db_, kTable, "k25", "v"));
 
-  const auto range = ScanRange(db, "k1", "k5");
-  ASSERT_TRUE(CommitWrite(db, "k25", "v"));
-
-  std::string reason;
-  EXPECT_FALSE(Revalidate(db, range, reason));
-  EXPECT_EQ(reason, "primary_range_result_changed");
+  EXPECT_FALSE(Revalidate(db_, range, reason_));
+  EXPECT_EQ(reason_, "primary_range_result_changed");
 }
 
-TEST(RangeValidationTest, ARowInsertedAtTheEndOfTheRangeAborts) {
+TEST_F(RangeValidationTest, ARowInsertedAtTheEndOfTheRangeAborts) {
   // The recorded keys are a strict prefix of the re-scan, so the divergence is
   // the first live row past them.
-  auto config = MakeConfig();
-  helios::storage::Database db(config);
-  ASSERT_TRUE(TestHelper::CreateTable(db, kTable));
-  SeedRows(db);
+  const auto range = ScanRange(db_, "k1", "k5");
+  ASSERT_TRUE(TestHelper::Write(db_, kTable, "k45", "v"));
 
-  const auto range = ScanRange(db, "k1", "k5");
-  ASSERT_TRUE(CommitWrite(db, "k45", "v"));
-
-  std::string reason;
-  EXPECT_FALSE(Revalidate(db, range, reason));
-  EXPECT_EQ(reason, "primary_range_result_changed");
+  EXPECT_FALSE(Revalidate(db_, range, reason_));
+  EXPECT_EQ(reason_, "primary_range_result_changed");
 }
 
-TEST(RangeValidationTest, ALimitedRangeIgnoresChangesPastItsRowLimit) {
-  auto config = MakeConfig();
-  helios::storage::Database db(config);
-  ASSERT_TRUE(TestHelper::CreateTable(db, kTable));
-  SeedRows(db);
-
-  const auto range = ScanRange(db, "k1", "k5", 2);
+TEST_F(RangeValidationTest, ALimitedRangeIgnoresChangesPastItsRowLimit) {
+  const auto range = ScanRange(db_, "k1", "k5", 2);
   ASSERT_EQ(keys(range.rows), (std::vector<std::string>{"k1", "k2"}));
-  ASSERT_TRUE(CommitWrite(db, "k45", "v"));
+  ASSERT_TRUE(TestHelper::Write(db_, kTable, "k45", "v"));
 
-  std::string reason;
-  EXPECT_TRUE(Revalidate(db, range, reason)) << reason;
+  EXPECT_TRUE(Revalidate(db_, range, reason_)) << reason_;
 }
 
-TEST(RangeValidationTest, ABlankRecordDoesNotConsumeTheRowLimit) {
+TEST_F(RangeValidationTest, ABlankRecordDoesNotConsumeTheRowLimit) {
   // The row limit counts live rows. A blank record between the first two of
   // them must leave the re-scan room to reach the second.
-  auto config = MakeConfig();
-  helios::storage::Database db(config);
-  ASSERT_TRUE(TestHelper::CreateTable(db, kTable));
-  SeedRows(db);
-
   // A write whose read set is stale inserts its blank record before
   // validation runs, and the abort leaves the record behind.
   std::string blank_reason;
-  ASSERT_FALSE(TestHelper::CommitRows(db, {{kTable, "k1", 0}},
+  ASSERT_FALSE(TestHelper::CommitRows(db_, {{kTable, "k1", 0}},
                                       {{kTable, "k15", TestHelper::Row("v")}},
                                       {}, {}, blank_reason));
-  EXPECT_FALSE(blank_reason.empty()) << "an abort names its reason";
+  EXPECT_EQ(blank_reason, "exact_read_tid_moved");
 
-  const auto range = ScanRange(db, "k1", "k5", 2);
+  const auto range = ScanRange(db_, "k1", "k5", 2);
   ASSERT_EQ(keys(range.rows), (std::vector<std::string>{"k1", "k2"}));
 
-  std::string reason;
-  EXPECT_TRUE(Revalidate(db, range, reason)) << reason;
+  EXPECT_TRUE(Revalidate(db_, range, reason_)) << reason_;
 }
 
-TEST(RangeValidationTest, AnEmptyRangeCommits) {
-  auto config = MakeConfig();
-  helios::storage::Database db(config);
-  ASSERT_TRUE(TestHelper::CreateTable(db, kTable));
-  SeedRows(db);
-
-  const auto range = ScanRange(db, "m1", "m9");
+TEST_F(RangeValidationTest, ARowAppearingInAnEmptyRangeAborts) {
+  const auto range = ScanRange(db_, "m1", "m9");
   ASSERT_TRUE(range.rows.empty() && range.visited.empty());
+  ASSERT_TRUE(Revalidate(db_, range, reason_)) << reason_;
+  ASSERT_TRUE(TestHelper::Write(db_, kTable, "m5", "v"));
 
-  std::string reason;
-  EXPECT_TRUE(Revalidate(db, range, reason)) << reason;
+  EXPECT_FALSE(Revalidate(db_, range, reason_));
+  EXPECT_EQ(reason_, "primary_range_result_changed");
 }
 
-TEST(RangeValidationTest, ARowAppearingInAnEmptyRangeAborts) {
-  auto config = MakeConfig();
-  helios::storage::Database db(config);
-  ASSERT_TRUE(TestHelper::CreateTable(db, kTable));
-  SeedRows(db);
-
-  const auto range = ScanRange(db, "m1", "m9");
-  ASSERT_TRUE(range.rows.empty() && range.visited.empty());
-  ASSERT_TRUE(CommitWrite(db, "m5", "v"));
-
-  std::string reason;
-  EXPECT_FALSE(Revalidate(db, range, reason));
-  EXPECT_EQ(reason, "primary_range_result_changed");
-}
-
-TEST(RangeValidationTest, ARangeReadSetRepeatingAKeyAborts) {
+TEST_F(RangeValidationTest, ARangeReadSetRepeatingAKeyAborts) {
   // A primary index cannot return the same key twice, so a range read set
   // that repeats one is rejected rather than matched by the positional walk.
-  auto config = MakeConfig();
-  helios::storage::Database db(config);
-  ASSERT_TRUE(TestHelper::CreateTable(db, kTable));
-  SeedRows(db);
-
-  auto range = ScanRange(db, "k1", "k5");
+  auto range = ScanRange(db_, "k1", "k5");
+  ASSERT_FALSE(range.rows.empty());
   range.rows.insert(range.rows.begin(), range.rows.front());
 
-  std::string reason;
-  EXPECT_FALSE(Revalidate(db, range, reason));
-  EXPECT_EQ(reason, "primary_range_result_changed");
+  EXPECT_FALSE(Revalidate(db_, range, reason_));
+  EXPECT_EQ(reason_, "primary_range_result_changed");
 }
 
-TEST(RangeValidationTest, AReverseRangeAbortsOnTheSameChange) {
-  auto config = MakeConfig();
-  helios::storage::Database db(config);
-  ASSERT_TRUE(TestHelper::CreateTable(db, kTable));
-  SeedRows(db);
-
-  const auto range = ScanRange(db, "k1", "k5", 0, true);
+TEST_F(RangeValidationTest, AReverseRangeAbortsOnTheSameChange) {
+  const auto range = ScanRange(db_, "k1", "k5", 0, true);
   ASSERT_EQ(keys(range.rows),
             (std::vector<std::string>{"k4", "k3", "k2", "k1"}));
-  ASSERT_TRUE(CommitDelete(db, "k2"));
+  EXPECT_TRUE(Revalidate(db_, range, reason_)) << reason_;
+  ASSERT_TRUE(TestHelper::Delete(db_, kTable, "k2"));
 
-  std::string reason;
-  EXPECT_FALSE(Revalidate(db, range, reason));
-  EXPECT_EQ(reason, "primary_range_result_changed");
+  EXPECT_FALSE(Revalidate(db_, range, reason_));
+  EXPECT_EQ(reason_, "primary_range_result_changed");
 }
 
-TEST(RangeValidationTest, APaxScanListsTheRecordsARowScanVisits) {
+TEST(PaxRangeTest, APaxScanListsTheRecordsARowScanVisits) {
   // The parallel scan must return the rows and list the tombstone a row scan
   // does.
-  auto config = MakeConfig();
+  TestHelper::TempDir dir;
+  auto config = dir.config();
   // A long epoch keeps the reaper away from the tombstone.
   config.epoch_duration_ms = 1000;
   helios::storage::Database db(config);
@@ -343,52 +242,36 @@ TEST(RangeValidationTest, APaxScanListsTheRecordsARowScanVisits) {
             TestHelper::records(scan.visited));
 }
 
-TEST(RangeValidationTest, ANonUniqueRecordInsertedUnderAScannedValueAborts) {
-  auto config = MakeConfig();
-  helios::storage::Database db(config);
-  ASSERT_TRUE(TestHelper::CreateTable(db, kTable));
-  seed_index(db);
-
-  const auto range = scan_index_range(db, "v1", TestHelper::prefix_end("v2"));
-  std::string reason;
-  ASSERT_TRUE(Revalidate(db, range, reason)) << reason;
+TEST_F(IndexRangeTest, ANonUniqueRecordInsertedUnderAScannedValueAborts) {
+  const auto range = scan_index_range(db_, "v1", TestHelper::prefix_end("v2"));
+  ASSERT_TRUE(Revalidate(db_, range, reason_)) << reason_;
 
   // The new record sits between v1's two non-unique index records.
-  ASSERT_TRUE(commit_indexed(db, "k15", "v1"));
-  EXPECT_FALSE(Revalidate(db, range, reason));
-  EXPECT_EQ(reason, "secondary_range_result_changed");
+  ASSERT_TRUE(insert_between());
+  EXPECT_FALSE(Revalidate(db_, range, reason_));
+  EXPECT_EQ(reason_, "secondary_range_result_changed");
 }
 
-TEST(RangeValidationTest, ANonUniqueRecordDeletedUnderAScannedValueAborts) {
+TEST_F(IndexRangeTest, ANonUniqueRecordDeletedUnderAScannedValueAborts) {
   // The base row stays; only the non-unique index record leaves the index.
-  auto config = MakeConfig();
-  helios::storage::Database db(config);
-  ASSERT_TRUE(TestHelper::CreateTable(db, kTable));
-  seed_index(db);
-
   const auto range =
-      scan_index_range(db, "v1", TestHelper::prefix_end("v2"), 0, true);
-  std::string reason;
-  ASSERT_TRUE(Revalidate(db, range, reason)) << reason;
+      scan_index_range(db_, "v1", TestHelper::prefix_end("v2"), 0, true);
+  ASSERT_TRUE(Revalidate(db_, range, reason_)) << reason_;
 
   ASSERT_TRUE(
-      TestHelper::CommitWrites(db, {}, {{kTable, kIndex, "v2", "k3", true}}));
-  EXPECT_FALSE(Revalidate(db, range, reason));
-  EXPECT_EQ(reason, "secondary_range_result_changed");
+      TestHelper::CommitWrites(db_, {}, {{kTable, kIndex, "v2", "k3", true}}));
+  EXPECT_FALSE(Revalidate(db_, range, reason_));
+  EXPECT_EQ(reason_, "secondary_range_result_changed");
 }
 
-TEST(RangeValidationTest, ALimitedIndexRangeIgnoresRecordsPastItsLimit) {
-  auto config = MakeConfig();
-  helios::storage::Database db(config);
-  ASSERT_TRUE(TestHelper::CreateTable(db, kTable));
-  seed_index(db);
-
+TEST_F(IndexRangeTest, ALimitedIndexRangeIgnoresRecordsPastItsLimit) {
   // The limit stops the scan at (v1, k1); a non-unique index record added
   // under v1 after it lies past the limit.
   const auto range =
-      scan_index_range(db, "v1", TestHelper::prefix_end("v2"), 1);
-  ASSERT_TRUE(commit_indexed(db, "k15", "v1"));
+      scan_index_range(db_, "v1", TestHelper::prefix_end("v2"), 1);
+  ASSERT_TRUE(insert_between());
 
-  std::string reason;
-  EXPECT_TRUE(Revalidate(db, range, reason)) << reason;
+  EXPECT_TRUE(Revalidate(db_, range, reason_)) << reason_;
 }
+
+}  // namespace
