@@ -1,0 +1,16 @@
+# With every log flush held for three seconds, an Async commit returns before
+# the flush and a Sync commit after it.
+CREATE TABLE t (id INT PRIMARY KEY);
+--exec HELIOS_DEBUG_SYNC_WAL_BEFORE_FDATASYNC=sleep:3000 include/restart_storage.sh
+--connect (slow_flush, 127.0.0.1, root, , durability, 3307)
+SET GLOBAL helios_commit_durability = 'async';
+SET @start = NOW(6);
+INSERT INTO t VALUES (1);
+SELECT TIMESTAMPDIFF(SECOND, @start, NOW(6)) < 3 AS returned_early;
+SET GLOBAL helios_commit_durability = 'sync';
+SET @start = NOW(6);
+INSERT INTO t VALUES (2);
+SELECT TIMESTAMPDIFF(SECOND, @start, NOW(6)) < 3 AS returned_early;
+--exec include/restart_storage.sh
+--connect (after, 127.0.0.1, root, , durability, 3307)
+SELECT id FROM t WHERE id = 2;

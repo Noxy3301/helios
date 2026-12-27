@@ -37,6 +37,7 @@
 
 #include "helios/database.h"
 #include "helios/pax.h"
+#include "util/debug_sync.h"
 
 #include <algorithm>
 #include <atomic>
@@ -1052,6 +1053,7 @@ class ChunkReader {
    */
   idx_t read() {
     const uint32_t first_slot = local_state_.current_slot;
+    HELIOS_DEBUG_SYNC("olap_scan.before_chunk");
     read_slots();
     if (preserve_landed()) {
       table_view_.chunk_rereads.fetch_add(1, std::memory_order_relaxed);

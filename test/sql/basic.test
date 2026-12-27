@@ -10,3 +10,21 @@ SELECT n, id FROM a WHERE s IS NULL;
 SELECT id FROM a WHERE s = '';
 SELECT id FROM a WHERE s = 'alice' AND n = 10;
 SELECT id FROM a WHERE id = 4;
+
+# A column of more than 2,048 bytes is refused by CREATE TABLE, not by the first
+# write, and the name stays free.
+--error ER_NOT_SUPPORTED_YET
+CREATE TABLE w (id INT PRIMARY KEY, s TEXT);
+--error ER_NOT_SUPPORTED_YET
+CREATE TABLE w (id INT PRIMARY KEY, s VARCHAR(513));
+CREATE TABLE w (id INT PRIMARY KEY, s VARCHAR(512));
+INSERT INTO w VALUES (1, REPEAT(_utf8mb4 X'F09F9880', 512));
+SELECT LENGTH(s), s = REPEAT(_utf8mb4 X'F09F9880', 512) AS same FROM w;
+
+# A table without a primary key takes row keys from the storage server, more
+# than one block (1,000) of them, and a reopened table takes a new block.
+CREATE TABLE h (v INT);
+INSERT INTO h WITH RECURSIVE n (v) AS (SELECT 1 UNION ALL SELECT v + 1 FROM n WHERE v < 40) SELECT x.v FROM n x JOIN n y;
+FLUSH TABLES h;
+INSERT INTO h VALUES (0);
+SELECT COUNT(*), SUM(v) FROM h;

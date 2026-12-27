@@ -18,3 +18,41 @@ SELECT COUNT(*), 1 AS x FROM empty_t GROUP BY x;
 SET use_secondary_engine = ON, secondary_engine_cost_threshold = 0;
 SELECT id, ASCII(SUBSTR(b, 2, 1)) FROM t ORDER BY id;
 SELECT id, SUBSTR(v, 1, 1) FROM t ORDER BY id;
+
+# '' is not NULL, for a column before and after one that has no NULL bit.
+SET use_secondary_engine = FORCED;
+CREATE TABLE e (id INT PRIMARY KEY, a VARCHAR(5), b VARCHAR(5) NOT NULL, c VARCHAR(5));
+INSERT INTO e VALUES (1, '', '', NULL), (2, NULL, '', ''), (3, 'x', 'x', 'x');
+--let $t = e
+--source include/offload.inc
+SELECT id, a, b, c FROM e ORDER BY id;
+SELECT id FROM e WHERE a = '';
+SELECT id FROM e WHERE c IS NULL;
+
+# DuckDB answers a filter from a column's minimum and maximum alone when it can,
+# so both must follow the rows written after the load.
+CREATE TABLE m (id INT PRIMARY KEY, n INT, d DECIMAL(15,2), t DATE);
+INSERT INTO m VALUES (1, 5, 5.25, '2000-01-02'), (2, 7, 7.50, '2010-06-15');
+--let $t = m
+--source include/offload.inc
+SELECT id FROM m WHERE n <= 7 AND d <= 7.50 AND t <= '2010-06-15' ORDER BY id;
+INSERT INTO m VALUES (3, 1, 0.25, '1970-01-01'), (4, 900, 900.75, '2099-12-31');
+let $c = 3;
+while ($c)
+{
+  let $low = `SELECT ELT($c, 'n = 1', 'd = 0.25', "t = '1970-01-01'")`;
+  let $high = `SELECT ELT($c, 'n = 900', 'd = 900.75', "t = '2099-12-31'")`;
+  let $loaded = `SELECT ELT($c, 'n <= 7', 'd <= 7.50', "t <= '2010-06-15'")`;
+  eval SELECT id FROM m WHERE $low;
+  eval SELECT id FROM m WHERE $high;
+  eval SELECT COUNT(*) FROM m WHERE $loaded;
+  dec $c;
+}
+
+# UNION ALL keeps equal rows. A UNION that drops them, or whose branches differ
+# in type, runs on the row path.
+SELECT x, y FROM (SELECT id AS x, n AS y FROM m WHERE n < 6 UNION ALL SELECT id + 10, n * 2 FROM m WHERE n < 6 UNION ALL SELECT id, n FROM m WHERE n = 5) u ORDER BY x, y;
+--error 3889
+SELECT x FROM (SELECT n AS x FROM m UNION SELECT id FROM m) u;
+--error 3889
+SELECT x FROM (SELECT n AS x FROM m UNION ALL SELECT 1.5 FROM m) u;

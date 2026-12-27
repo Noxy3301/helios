@@ -34,3 +34,21 @@ INSERT INTO i VALUES (1, 'a'), (2, 'b');
 CREATE INDEX s ON i (s);
 INSERT INTO i VALUES (3, 'b');
 SELECT id FROM i FORCE INDEX (s) WHERE s = 'b' ORDER BY id;
+
+# A new primary key moves the row with every index entry, onto a free key only.
+CREATE TABLE m (id INT PRIMARY KEY, u INT NOT NULL, v INT NOT NULL, UNIQUE KEY u (u), KEY v (v));
+INSERT INTO m VALUES (1, 10, 5), (2, 20, 5), (3, 30, 6);
+UPDATE m SET id = id + 100;
+SELECT id, u, v FROM m ORDER BY id;
+SELECT id FROM m FORCE INDEX (u) WHERE u = 10;
+SELECT id FROM m FORCE INDEX (v) WHERE v = 5 ORDER BY id;
+--error ER_DUP_ENTRY
+UPDATE m SET id = id + 1;
+UPDATE m SET id = id + 1 ORDER BY id DESC;
+SELECT id, u, v FROM m ORDER BY id;
+
+# An ordered UPDATE reads the rows of a key list again by their row ids.
+SET GLOBAL helios_read_path = 'row';
+UPDATE m FORCE INDEX (PRIMARY) SET v = 0 WHERE id IN (102, 103, 104) ORDER BY u DESC LIMIT 2;
+SELECT id, v FROM m ORDER BY id;
+SET GLOBAL helios_read_path = 'plan';

@@ -20,6 +20,7 @@
 #include <thread>
 #include <vector>
 
+#include "helios/database.h"
 #include "util/epoch_framework.h"
 #include "wal/log_record.h"
 #include "wal/logger.h"
@@ -486,6 +487,32 @@ TEST_F(LoggerDurabilityTest, RecoverReportsTheDurableEpochOfAnExistingLog) {
   EXPECT_EQ(reopened.GetDurableEpoch(), 8u);
   ASSERT_EQ(keys.size(), 1u);
   EXPECT_EQ(keys[0], "alice");
+}
+
+// The epoch a server resumes at must stay below the high-water mark, past which
+// epochs would wrap and compare in the wrong order.
+TEST_F(LoggerDurabilityTest, DatabaseRefusesALogThatEndsAtTheHighWaterMark) {
+  ::testing::FLAGS_gtest_death_test_style = "threadsafe";
+  // A record without writes, so that nothing else stops the recovery.
+  LogRecord record;
+  record.epoch = helios::storage::epoch::Framework::kEpochHighWater - 1;
+  PackedLogRecord packed{record.epoch, {}};
+  msgpack::pack(packed, record);
+  {
+    Logger logger(config_);
+    ASSERT_EQ(logger.Recover().status, Logger::RecoveryStatus::kOk);
+    logger.Start();
+    logger.Enqueue(std::move(packed));
+    logger.RequestFlush(record.epoch);
+    logger.Stop();
+  }
+  ASSERT_EQ(Logger(config_).Recover().durable_epoch, record.epoch);
+  EXPECT_EXIT(
+      {
+        helios::storage::Database db(config_);
+        _exit(0);
+      },
+      ::testing::ExitedWithCode(EXIT_FAILURE), "");
 }
 
 }  // namespace

@@ -1,0 +1,16 @@
+CREATE TABLE t (id INT PRIMARY KEY);
+SET GLOBAL helios_commit_durability = 'async';
+SET @start = NOW(6);
+INSERT INTO t VALUES (1);
+SELECT TIMESTAMPDIFF(SECOND, @start, NOW(6)) < 3 AS returned_early;
+returned_early
+1
+SET GLOBAL helios_commit_durability = 'sync';
+SET @start = NOW(6);
+INSERT INTO t VALUES (2);
+SELECT TIMESTAMPDIFF(SECOND, @start, NOW(6)) < 3 AS returned_early;
+returned_early
+0
+SELECT id FROM t WHERE id = 2;
+id
+2

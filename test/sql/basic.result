@@ -22,3 +22,19 @@ id
 1
 SELECT id FROM a WHERE id = 4;
 id
+CREATE TABLE w (id INT PRIMARY KEY, s TEXT);
+ERROR 42000: This version of MySQL doesn't yet support 'Helios: column s (text) exceeds the PAX cell limit of 2048 bytes'
+CREATE TABLE w (id INT PRIMARY KEY, s VARCHAR(513));
+ERROR 42000: This version of MySQL doesn't yet support 'Helios: column s (varchar(513)) exceeds the PAX cell limit of 2048 bytes'
+CREATE TABLE w (id INT PRIMARY KEY, s VARCHAR(512));
+INSERT INTO w VALUES (1, REPEAT(_utf8mb4 X'F09F9880', 512));
+SELECT LENGTH(s), s = REPEAT(_utf8mb4 X'F09F9880', 512) AS same FROM w;
+LENGTH(s)	same
+2048	1
+CREATE TABLE h (v INT);
+INSERT INTO h WITH RECURSIVE n (v) AS (SELECT 1 UNION ALL SELECT v + 1 FROM n WHERE v < 40) SELECT x.v FROM n x JOIN n y;
+FLUSH TABLES h;
+INSERT INTO h VALUES (0);
+SELECT COUNT(*), SUM(v) FROM h;
+COUNT(*)	SUM(v)
+1601	32800

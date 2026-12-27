@@ -1,0 +1,49 @@
+CREATE TABLE t1 (id INT PRIMARY KEY, a VARCHAR(5), b INT NOT NULL, c VARCHAR(5));
+CREATE TABLE t2 LIKE t1;
+INSERT INTO t1 VALUES (1, 'x', 1, ''), (2, '', 2, NULL), (3, NULL, 3, 'z');
+INSERT INTO t2 SELECT * FROM t1;
+ALTER TABLE t1 SECONDARY_ENGINE = HELIOS_DUCKDB;
+ALTER TABLE t1 SECONDARY_LOAD;
+ALTER TABLE t2 SECONDARY_ENGINE = HELIOS_DUCKDB;
+ALTER TABLE t2 SECONDARY_LOAD;
+SET use_secondary_engine = FORCED;
+SELECT id, a, b, c FROM t2 ORDER BY id;
+BEGIN;
+UPDATE t2 SET a = NULL, c = 'new' WHERE id = 1;
+DELETE FROM t2 WHERE id = 2;
+INSERT INTO t2 VALUES (4, 'new', 4, 'new');
+COMMIT;
+id	a	b	c
+1	x	1	
+2		2	NULL
+3	NULL	3	z
+SELECT id, a, b, c FROM t2 ORDER BY id;
+id	a	b	c
+1	NULL	1	new
+3	NULL	3	z
+4	new	4	new
+SET use_secondary_engine = FORCED;
+SELECT id, a, b, c FROM t1 ORDER BY id;
+BEGIN;
+UPDATE t1 SET a = NULL, c = 'new' WHERE id = 1;
+DELETE FROM t1 WHERE id = 2;
+INSERT INTO t1 VALUES (4, 'new', 4, 'new');
+COMMIT;
+id	a	b	c
+1	x	1	
+2		2	NULL
+3	NULL	3	z
+SELECT id, a, b, c FROM t1 ORDER BY id;
+id	a	b	c
+1	NULL	1	new
+3	NULL	3	z
+4	new	4	new
+SET use_secondary_engine = FORCED;
+SET GLOBAL helios_commit_durability = 'async';
+UPDATE t1 SET b = b + 10;
+SELECT id, b FROM t1 ORDER BY id;
+id	b
+1	11
+3	13
+4	14
+SET GLOBAL helios_commit_durability = 'sync';

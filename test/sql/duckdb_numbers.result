@@ -1,0 +1,63 @@
+CREATE TABLE n (id INT PRIMARY KEY, d DECIMAL(15,2), a DECIMAL(15,2), w DECIMAL(20,2), x DOUBLE, b BIGINT);
+INSERT INTO n VALUES (1, 0.05, 99999999.99, 9007199254740993.50, 9007199254740994E0, 9007199254740995), (2, 0.06, 100000000, -9007199254740993.50, -9007199254740994E0, 9007199254740996), (3, 0.07, 1.5, NULL, 1, 1);
+ALTER TABLE n SECONDARY_ENGINE = HELIOS_DUCKDB;
+ALTER TABLE n SECONDARY_LOAD;
+SET use_secondary_engine = FORCED;
+SELECT id FROM n WHERE d BETWEEN '0.06' - 0.01 AND '0.06' + 0.01 ORDER BY id;
+id
+1
+2
+SELECT id FROM n WHERE d = 6.0E-2;
+id
+2
+SELECT id FROM n WHERE w + 0 = x ORDER BY id;
+id
+1
+2
+SELECT id FROM n WHERE CASE WHEN id < 3 THEN w ELSE 0E0 END = x ORDER BY id;
+id
+1
+2
+SELECT d % 0E0 FROM n WHERE id = 1;
+d % 0E0
+NULL
+SELECT SUM(a * 100000000), SUM(a * a), MIN(a * a) * MAX(a) FROM n;
+SUM(a * 100000000)	SUM(a * a)	MIN(a * a) * MAX(a)
+20000000149000000.00	19999999998000002.2501	225000000.000000
+SELECT SUM(a * (1 - a) * (1 + a)), SUM(d * (1 - d) * (1 + d)) FROM n;
+SUM(a * (1 - a) * (1 + a))	SUM(d * (1 - d) * (1 + d))
+-1999999999699999800030001.884999	0.179316
+SET use_secondary_engine = OFF;
+SELECT id FROM n WHERE d BETWEEN '0.06' - 0.01 AND '0.06' + 0.01 ORDER BY id;
+id
+1
+2
+SELECT id FROM n WHERE d = 6.0E-2;
+id
+2
+SELECT id FROM n WHERE w + 0 = x ORDER BY id;
+id
+1
+2
+SELECT id FROM n WHERE CASE WHEN id < 3 THEN w ELSE 0E0 END = x ORDER BY id;
+id
+1
+2
+SELECT d % 0E0 FROM n WHERE id = 1;
+d % 0E0
+NULL
+Warnings:
+Warning	1365	Division by 0
+SELECT SUM(a * 100000000), SUM(a * a), MIN(a * a) * MAX(a) FROM n;
+SUM(a * 100000000)	SUM(a * a)	MIN(a * a) * MAX(a)
+20000000149000000.00	19999999998000002.2501	225000000.000000
+SELECT SUM(a * (1 - a) * (1 + a)), SUM(d * (1 - d) * (1 + d)) FROM n;
+SUM(a * (1 - a) * (1 + a))	SUM(d * (1 - d) * (1 + d))
+-1999999999699999800030001.884999	0.179316
+SET use_secondary_engine = FORCED;
+SELECT id FROM n WHERE b = x + 2E0;
+ERROR HY000: Secondary engine operation failed. HELIOS_DUCKDB duckdb-query: integer column against DOUBLE.
+SELECT AVG(w) * 1E0 FROM n;
+ERROR HY000: Secondary engine operation failed. HELIOS_DUCKDB duckdb-query: decimal AVG operand in a DOUBLE context.
+SELECT (d * 1E308) * 1E308 FROM n;
+ERROR HY000: HELIOS_DUCKDB duckdb executor: Out of Range Error: DOUBLE value is out of range

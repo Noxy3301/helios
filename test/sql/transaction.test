@@ -67,16 +67,83 @@ while ($i)
   dec $i;
 }
 
-# A transaction plan reads a UNIQUE index over the primary key from the primary
-# index, and a row inserted into the range it read fails the commit.
+# A transaction plan reads the later statements' rows with the first one. It
+# reads a UNIQUE index over the primary key from the primary index, and a row
+# inserted into the range fails the commit.
 CREATE TABLE p (a INT, b INT, v INT, PRIMARY KEY (a, b), UNIQUE KEY alias (a, b));
 INSERT INTO p VALUES (1, 3, 1), (1, 5, 2), (2, 1, 3);
 SET GLOBAL helios_read_path = 'plan';
-SET @_tx_plan = 'SI:p:alias:1';
+SET @_tx_plan = 'R:t:1;SI:p:alias:1';
 BEGIN;
-SELECT * FROM p FORCE INDEX (alias) WHERE a = 1 ORDER BY a, b;
+SELECT y FROM t WHERE id = 1;
 --connection other
 INSERT INTO p VALUES (1, 9, 4);
 --connection default
+SELECT * FROM p FORCE INDEX (alias) WHERE a = 1 ORDER BY a, b;
+--error ER_ERROR_DURING_COMMIT
+COMMIT;
+
+# So does a change to a row it read.
+SET @_tx_plan = 'SI:p:alias:1;R:t:1';
+BEGIN;
+SELECT * FROM p FORCE INDEX (alias) WHERE a = 1 ORDER BY a, b;
+--connection other
+UPDATE t SET y = 100 WHERE id = 1;
+--connection default
+SELECT y FROM t WHERE id = 1;
+--error ER_ERROR_DURING_COMMIT
+COMMIT;
+
+# A row that appears in a range a transaction read fails its commit.
+CREATE TABLE r (id INT PRIMARY KEY, n INT NOT NULL, KEY n (n));
+INSERT INTO r VALUES (10, 1), (20, 1), (30, 2);
+let $i = 4;
+while ($i)
+{
+  let $path = `SELECT ELT($i, 'plan', 'plan', 'row', 'row')`;
+  let $range = `SELECT ELT($i, "(PRIMARY) WHERE id < 25", "(n) WHERE n = 1", "(PRIMARY) WHERE id < 25", "(n) WHERE n = 1")`;
+  eval SET GLOBAL helios_read_path = '$path';
+  BEGIN;
+  eval SELECT id FROM r FORCE INDEX $range ORDER BY id;
+  --connection other
+  eval INSERT INTO r VALUES (1$i, 1);
+  --connection default
+  --error ER_ERROR_DURING_COMMIT
+  COMMIT;
+  dec $i;
+}
+
+# A statement that fails after it wrote a row fails its transaction, because
+# the plugin cannot undo the statement alone.
+CREATE TABLE s (id INT PRIMARY KEY, u INT NOT NULL, UNIQUE KEY u (u));
+INSERT INTO s VALUES (1, 10), (2, 20), (3, 21);
+BEGIN;
+--error ER_DUP_ENTRY
+UPDATE s SET u = u + 1 WHERE id < 3 ORDER BY id;
+--error ER_ERROR_DURING_COMMIT
+COMMIT;
+BEGIN;
+--error ER_DUP_ENTRY
+UPDATE s SET u = u + 1 WHERE id < 3 ORDER BY id;
+--error ER_LOCK_DEADLOCK
+SELECT id FROM s;
+SELECT id, u FROM s ORDER BY id;
+
+# One that fails before it wrote anything does not.
+BEGIN;
+INSERT INTO s VALUES (4, 40);
+--error ER_SUBQUERY_NO_1_ROW
+SELECT (SELECT u FROM s) FROM s;
+COMMIT;
+SELECT id FROM s WHERE u = 40;
+
+# A statement inside a trigger does not hide what the outer one wrote.
+--delimiter |
+CREATE TRIGGER s_ai AFTER INSERT ON s FOR EACH ROW
+BEGIN UPDATE r SET n = 0 WHERE id = -1; SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'no'; END|
+--delimiter ;
+BEGIN;
+--error ER_SIGNAL_EXCEPTION
+INSERT INTO s VALUES (5, 50);
 --error ER_ERROR_DURING_COMMIT
 COMMIT;

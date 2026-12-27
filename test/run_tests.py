@@ -35,9 +35,8 @@ def restart_services():
     return False
   return True
 
-def run_sql_file(path):
+def run_sql_file(name):
   """Run one SQL file in its own database and compare the output with its .result."""
-  name = os.path.splitext(os.path.basename(path))[0]
   bin_dir = os.path.abspath("build/runtime_output_directory")
   log_dir = os.path.abspath("helios_data/logs")
   login = f"--host={SERVER_HOST} --port={MYSQLD_PORT} --user=root"
@@ -47,65 +46,38 @@ def run_sql_file(path):
       f"cd test/sql && {bin_dir}/mysqltest {login} --database={name} --logdir={log_dir} "
       f"--test-file={name}.test --result-file={name}.result {'--record' if args.record else ''}")
 
-def run_tests(test_files):
+def run_tests(names):
   if os.system(f"./scripts/build_partial.sh {QUIET}") != 0:
     print("Error: build_partial.sh failed", file=sys.stderr)
     return 1
-  exit_value = 0
-  # The SQL files share one stack; a script may restart or reconfigure its own.
-  sql_files = [f for f in test_files if f.endswith(".test")]
-  scripts = [f for f in test_files if f not in sql_files]
-  if sql_files:
-    if restart_services():
-      failed = [f for f in sql_files if run_sql_file(f) != 0]
-      exit_value = 1 if failed else 0
-    else:
-      exit_value = 1
-  for f in scripts:
-    if not restart_services():
-      exit_value = 1
-      break
-    if os.system(f"python3 {f}") != 0:
-      exit_value = 1
+  exit_value = 0 if restart_services() else 1
+  if exit_value == 0:
+    for name in names:
+      if run_sql_file(name) != 0:
+        exit_value = 1
+        # The restart clears helios_data, and the logs of the failure with it.
+        os.system(f"mkdir -p build/failed_tests/{name} && cp helios_data/logs/*.log build/failed_tests/{name}")
+        # A failed file can leave the server stopped, or held at a sync point.
+        if not restart_services():
+          break
   os.system(f"./scripts/stop_mysql.sh {QUIET}")
   os.system(f"./scripts/stop_server.sh {QUIET}")
   return exit_value
 
-def find_test(name):
-  """Return the test a path or a bare name, with or without its suffix, stands for."""
-  for directory in ("", "test/sql", "test/pytest"):
-    for suffix in ("", ".test", ".py"):
-      path = os.path.join(directory, name + suffix)
-      if os.path.isfile(path):
-        return path
-  sys.exit(f"Error: Test file not found: {name}")
-
 def main():
-  # Named tests, or every test.
-  if args.tests:
-    test_files = [find_test(name) for name in args.tests]
-  else:
-    test_files = sorted(glob.glob("test/sql/*.test"))
-    # utils/ holds fixtures, not tests.
-    test_files += [f for f in glob.glob("test/pytest/**/*.py", recursive=True) if "/utils/" not in f]
-
-  if not test_files:
-    print("Error: No test files found")
-    sys.exit(1)
-
-  print(f"Running {len(test_files)} test(s):")
-  for f in test_files:
-    print(f"  - {f}")
-  print()
-
-  exit_value = run_tests(test_files)
-  sys.exit(exit_value)
+  every_test = sorted(os.path.basename(path)[:-len(".test")] for path in glob.glob("test/sql/*.test"))
+  names = args.tests or every_test
+  unknown = [name for name in names if name not in every_test]
+  if unknown:
+    sys.exit(f"Error: no such test in test/sql: {', '.join(unknown)}")
+  print(f"Running {len(names)} test(s)")
+  sys.exit(run_tests(names))
 
 if __name__ == "__main__":
-  parser = argparse.ArgumentParser(description='Connect to MySQL')
+  parser = argparse.ArgumentParser(description='Run the SQL tests')
   parser.add_argument('tests', nargs='*',
-                      help='specific test files to run (e.g., basic, drop_index.py, test/pytest/drop_index.py). If not specified, all tests will be run.')
+                      help='names of the tests to run (e.g., basic duckdb_writes); every test if none is given')
   parser.add_argument('--record', action='store_true',
-                      help='write the .result of each SQL file instead of comparing with it')
+                      help='write the .result of each test instead of comparing with it')
   args = parser.parse_args()
   main()

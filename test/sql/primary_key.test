@@ -29,6 +29,8 @@ while ($i)
     eval SELECT y, z FROM b FORCE INDEX ($key) WHERE x = 'b' AND y > 1 AND y <= 6 ORDER BY y, z;
     eval SELECT x, y FROM b FORCE INDEX ($key) WHERE x >= 'b' ORDER BY x, y, z;
     eval SELECT v FROM b FORCE INDEX ($key) WHERE (x, y, z) IN (('ab', 1, 9), ('b', 3, 1), ('c', 1, 1)) ORDER BY v;
+    # The LIMIT counts the rows that pass v = 4, not the rows of the scan.
+    eval SELECT v FROM b FORCE INDEX ($key) WHERE x = 'b' AND v = 4 ORDER BY y LIMIT 1;
     dec $k;
   }
   dec $i;
