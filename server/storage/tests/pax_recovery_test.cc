@@ -65,21 +65,9 @@ std::string Row(int32_t integer, int64_t cents) {
 
 class PaxRecoveryTest : public ::testing::Test {
  protected:
-  helios::storage::Config config_;
-
-  void SetUp() override {
-    std::string pattern =
-        (std::filesystem::temp_directory_path() / "helios_pax_recovery_XXXXXX")
-            .string();
-    std::vector<char> path(pattern.begin(), pattern.end());
-    path.push_back('\0');
-    ASSERT_NE(::mkdtemp(path.data()), nullptr);
-    config_.work_dir = path.data();
-    config_.epoch_duration_ms = 1;
-    config_.wal_segment_bytes = 1u << 20;
-  }
-
-  void TearDown() override { std::filesystem::remove_all(config_.work_dir); }
+  TestHelper::TempDir dir_;
+  helios::storage::Config config_ = dir_.config();
+  void SetUp() override { config_.epoch_duration_ms = 1; }
 };
 
 TEST_F(PaxRecoveryTest, RestoresSchemaBeforeCheckpointAndWalValues) {
@@ -370,8 +358,8 @@ TEST_F(PaxRecoveryTest, RefusesToRecoverValuesWithoutTheirSchema) {
 }
 
 TEST_F(PaxRecoveryTest, RejectsAnUnreadablePublishedCatalog) {
-  std::ofstream(std::filesystem::path(config_.work_dir) / "pax_schema.catalog")
-      << "unfinished";
+  ASSERT_TRUE(std::ofstream(std::filesystem::path(config_.work_dir) /
+                            "pax_schema.catalog") << "unfinished");
   EXPECT_EQ(pax::LoadCatalog(config_.work_dir).status,
             pax::Catalog::Status::kUnusable);
   EXPECT_EXIT(

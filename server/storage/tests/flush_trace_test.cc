@@ -18,6 +18,8 @@
 #include <string>
 #include <vector>
 
+#include "temp_dir.h"
+
 namespace {
 
 using helios::storage::wal::FlushTrace;
@@ -28,32 +30,6 @@ struct Meta {
   uint64_t groups = 0;
   uint64_t closes = 0;
   uint64_t commits = 0;
-};
-
-// A fresh, unique directory under the system temp dir, removed on scope
-// exit. Each caller gets its own directory so the two tests below cannot see
-// each other's files.
-class ScopedTraceDir {
- public:
-  explicit ScopedTraceDir(const char *tag) {
-    std::string pattern =
-        (std::filesystem::temp_directory_path() /
-         (std::string("helios_flush_trace_") + tag + "_XXXXXX"))
-            .string();
-    std::vector<char> buffer(pattern.begin(), pattern.end());
-    buffer.push_back('\0');
-    const char *dir = ::mkdtemp(buffer.data());
-    EXPECT_NE(dir, nullptr) << pattern;
-    if (dir != nullptr) path_ = dir;
-  }
-  ~ScopedTraceDir() {
-    std::error_code ec;
-    std::filesystem::remove_all(path_, ec);
-  }
-  std::string prefix() const { return path_ + "/trace"; }
-
- private:
-  std::string path_;
 };
 
 Meta ReadMeta(const std::string &prefix) {
@@ -96,7 +72,8 @@ std::string ReadWholeFile(const std::string &path) {
 // Records two flush groups and one epoch closure, then dumps them and exits.
 // Runs inside a death-test child only: FlushTrace reads its enable switch at
 // the first Instance() call, so the parent must never construct it.
-void RecordAndDump() {
+void RecordAndDump(const std::string &prefix) {
+  ASSERT_EQ(::setenv("HELIOS_FLUSH_TRACE", prefix.c_str(), 1), 0);
   auto &trace = FlushTrace::Instance();
   ASSERT_TRUE(trace.Enabled());
 
@@ -123,14 +100,9 @@ void RecordAndDump() {
 }  // namespace
 
 TEST(FlushTraceTest, DumpWritesAManifestNamingExistingDataFiles) {
-  ScopedTraceDir dir("dump");
-  const std::string prefix = dir.prefix();
-  EXPECT_EXIT(
-      {
-        ASSERT_EQ(::setenv("HELIOS_FLUSH_TRACE", prefix.c_str(), 1), 0);
-        RecordAndDump();
-      },
-      ::testing::ExitedWithCode(0), "");
+  TestHelper::TempDir dir;
+  const std::string prefix = dir.path() + "/trace";
+  EXPECT_EXIT(RecordAndDump(prefix), ::testing::ExitedWithCode(0), "");
 
   const Meta meta = ReadMeta(prefix);
   EXPECT_EQ(meta.groups, 2u);
@@ -143,14 +115,9 @@ TEST(FlushTraceTest, DumpWritesAManifestNamingExistingDataFiles) {
 }
 
 TEST(FlushTraceTest, ASecondDumpDoesNotReplaceTheFirstGeneration) {
-  ScopedTraceDir dir("redump");
-  const std::string prefix = dir.prefix();
-  EXPECT_EXIT(
-      {
-        ASSERT_EQ(::setenv("HELIOS_FLUSH_TRACE", prefix.c_str(), 1), 0);
-        RecordAndDump();
-      },
-      ::testing::ExitedWithCode(0), "");
+  TestHelper::TempDir dir;
+  const std::string prefix = dir.path() + "/trace";
+  EXPECT_EXIT(RecordAndDump(prefix), ::testing::ExitedWithCode(0), "");
 
   const Meta first = ReadMeta(prefix);
   const std::string first_stem =
@@ -160,12 +127,7 @@ TEST(FlushTraceTest, ASecondDumpDoesNotReplaceTheFirstGeneration) {
 
   // A second process, same prefix: its own FlushTrace claims the next
   // generation the filesystem does not already hold.
-  EXPECT_EXIT(
-      {
-        ASSERT_EQ(::setenv("HELIOS_FLUSH_TRACE", prefix.c_str(), 1), 0);
-        RecordAndDump();
-      },
-      ::testing::ExitedWithCode(0), "");
+  EXPECT_EXIT(RecordAndDump(prefix), ::testing::ExitedWithCode(0), "");
 
   const Meta second = ReadMeta(prefix);
   EXPECT_GT(second.generation, first.generation);
@@ -176,8 +138,8 @@ TEST(FlushTraceTest, ASecondDumpDoesNotReplaceTheFirstGeneration) {
 }
 
 TEST(FlushTraceTest, ALockedPrefixLeavesTracingDisabled) {
-  ScopedTraceDir dir("locked");
-  const std::string prefix = dir.prefix();
+  TestHelper::TempDir dir;
+  const std::string prefix = dir.path() + "/trace";
 
   // Stand in for another process already holding the prefix: the parent
   // takes the lock itself but still never constructs FlushTrace.
@@ -199,8 +161,8 @@ TEST(FlushTraceTest, ALockedPrefixLeavesTracingDisabled) {
 }
 
 TEST(FlushTraceTest, AnUnusableGenerationScanReleasesTheLock) {
-  ScopedTraceDir dir("unusable");
-  const std::string prefix = dir.prefix();
+  TestHelper::TempDir dir;
+  const std::string prefix = dir.path() + "/trace";
 
   // A generation file that is a symlink to itself makes stat fail with
   // ELOOP: not ENOENT, so the scan reports the prefix unusable while the

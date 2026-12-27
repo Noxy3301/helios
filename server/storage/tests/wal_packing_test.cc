@@ -9,7 +9,6 @@
 
 #include <algorithm>
 #include <cstdint>
-#include <filesystem>
 #include <fstream>
 #include <iterator>
 #include <map>
@@ -25,6 +24,7 @@
 #include "db_helper.h"
 #include "wal/log_record.h"
 #include "wal/wal.h"
+#include "wal_helper.h"
 
 namespace {
 
@@ -139,26 +139,8 @@ std::vector<std::string> FramePayloads(const std::string &work_dir) {
 
 class WalPackingTest : public ::testing::Test {
  protected:
+  TestHelper::TempDir dir_;
   static constexpr uint64_t kSegmentBytes = 16ull << 20;
-
-  void SetUp() override {
-    std::string pattern =
-        (std::filesystem::temp_directory_path() / "helios_walpack_XXXXXX")
-            .string();
-    std::vector<char> buffer(pattern.begin(), pattern.end());
-    buffer.push_back('\0');
-    ASSERT_NE(::mkdtemp(buffer.data()), nullptr);
-    root_ = buffer.data();
-    work_dir_ = root_ + "/logs";
-  }
-
-  void TearDown() override {
-    std::error_code ec;
-    std::filesystem::remove_all(root_, ec);
-  }
-
-  std::string root_;
-  std::string work_dir_;
 };
 
 TEST_F(WalPackingTest, AFramePayloadIsTheListPacking) {
@@ -172,24 +154,21 @@ TEST_F(WalPackingTest, AFramePayloadIsTheListPacking) {
   }
 
   {
-    Wal wal(work_dir_, helios::storage::wal::WalIo::Posix(), kSegmentBytes);
+    Wal wal(dir_.path(), helios::storage::wal::WalIo::Posix(), kSegmentBytes);
     ASSERT_EQ(wal.Scan().status, WalScanResult::Status::kOk);
     std::map<EpochNumber, PackedLogRecords> buckets;
     buckets[kEpoch] = packed;
     ASSERT_TRUE(wal.AppendGroup(buckets, kEpoch).ok);
   }
 
-  const auto payloads = FramePayloads(work_dir_);
+  const auto payloads = FramePayloads(dir_.path());
   ASSERT_EQ(payloads.size(), 1u);
   EXPECT_TRUE(payloads[0] == Packed(records));
 
-  Wal wal(work_dir_, helios::storage::wal::WalIo::Posix(), kSegmentBytes);
-  LogRecords scanned;
-  const auto scan = wal.Scan(0, [&scanned](const LogRecords &batch) {
-    scanned.insert(scanned.end(), batch.begin(), batch.end());
-  });
+  Wal wal(dir_.path(), helios::storage::wal::WalIo::Posix(), kSegmentBytes);
+  const auto scan = TestHelper::scan_records(wal);
   ASSERT_EQ(scan.status, WalScanResult::Status::kOk) << scan.detail;
-  EXPECT_TRUE(Packed(scanned) == payloads[0]);
+  EXPECT_TRUE(Packed(scan.records) == payloads[0]);
 }
 
 // One commit's writes and the secondary keys whose list it leaves empty.
@@ -252,7 +231,7 @@ TEST_F(WalPackingTest, ACommitRecordIsTheLogRecordPacking) {
   {
     helios::storage::Config config;
     config.epoch_duration_ms = 10;
-    config.work_dir = work_dir_;
+    config.work_dir = dir_.path();
     config.wal_segment_bytes = 1ull << 20;
     helios::storage::Database db(config);
     ASSERT_TRUE(TestHelper::CreateTable(db, table));
@@ -271,7 +250,7 @@ TEST_F(WalPackingTest, ACommitRecordIsTheLogRecordPacking) {
   // Decode each payload and pack the result again: equal bytes mean the
   // commit wrote msgpack's own packing of the fields it decodes to.
   LogRecords logged;
-  for (const auto &payload : FramePayloads(work_dir_)) {
+  for (const auto &payload : FramePayloads(dir_.path())) {
     LogRecords records;
     msgpack::unpack(payload.data(), payload.size()).get().convert(records);
     EXPECT_TRUE(Packed(records) == payload);

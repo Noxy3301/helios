@@ -32,7 +32,7 @@ class TempDir {
 
   helios::storage::Config config() const {
     helios::storage::Config config;
-    config.work_dir = path_ + "/logs";
+    config.work_dir = path_;
     config.wal_segment_bytes = 1u << 20;
     return config;
   }

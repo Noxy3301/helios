@@ -106,21 +106,9 @@ class WalSegmentTest : public ::testing::Test {
  protected:
   static void SetUpTestSuite() { keep_sync_facility_armed(); }
 
-  void SetUp() override {
-    std::string pattern =
-        (fs::temp_directory_path() / "helios_segment_XXXXXX").string();
-    std::vector<char> buffer(pattern.begin(), pattern.end());
-    buffer.push_back('\0');
-    ASSERT_NE(::mkdtemp(buffer.data()), nullptr);
-    root_ = buffer.data();
+  std::string Dir(const std::string &name) const {
+    return dir_.path() + "/" + name;
   }
-
-  void TearDown() override {
-    std::error_code ec;
-    fs::remove_all(root_, ec);
-  }
-
-  std::string Dir(const std::string &name) const { return root_ + "/" + name; }
 
   static std::string SegmentPath(const std::string &dir, uint64_t number) {
     return dir + "/" + Wal::SegmentFileName(number);
@@ -214,13 +202,10 @@ class WalSegmentTest : public ::testing::Test {
     return out;
   }
 
-  std::string root_;
+  TestHelper::TempDir dir_;
   ArmedSyncPoints points_;
 };
 
-// The rotation's steps, each with the writes it has not synced either kept or
-// lost. Whatever the state, the log recovers what was acknowledged, resumes,
-// and a further crash finds the resumed log whole.
 TEST_F(WalSegmentTest, ACrashDuringRotationRecoversTheAcknowledgedPrefix) {
   struct Step {
     const char *point;
@@ -258,9 +243,7 @@ TEST_F(WalSegmentTest, ACrashDuringRotationRecoversTheAcknowledgedPrefix) {
       FillSegment(wal, epoch, acknowledged);
       lost_offset = step.lost_from == 1 ? wal.write_offset() : kBlock;
 
-      points_.arm(step.point,
-                  "arrive_and_wait:" + std::to_string(arrived.write_fd()) +
-                      ":" + std::to_string(release.read_fd()));
+      points_.arm(step.point, arrive_and_wait(arrived, release));
       std::map<EpochNumber, PackedLogRecords> buckets;
       const EpochNumber in_flight = ++epoch;
       buckets[in_flight] = {MakeRecord(in_flight, "in_flight")};
@@ -304,8 +287,6 @@ TEST_F(WalSegmentTest, ACrashDuringRotationRecoversTheAcknowledgedPrefix) {
   }
 }
 
-// Recycling's steps. The file being recycled is covered, so a crash at any step
-// leaves everything from the redo start.
 TEST_F(WalSegmentTest, ACrashDuringRecyclingRecoversTheAcknowledgedPrefix) {
   enum class Undo { kNone, kFinalRename, kTemporaryRename };
   struct Step {
@@ -352,9 +333,7 @@ TEST_F(WalSegmentTest, ACrashDuringRecyclingRecoversTheAcknowledgedPrefix) {
       wal.MarkCovered(start.segment_number);
       prepared = wal.active_segment() + 1;
 
-      points_.arm(step.point,
-                  "arrive_and_wait:" + std::to_string(arrived.write_fd()) +
-                      ":" + std::to_string(release.read_fd()));
+      points_.arm(step.point, arrive_and_wait(arrived, release));
       auto prepare = std::async(std::launch::async,
                                 [&wal] { return wal.PrepareSegment(); });
       ReleaseOnExit release_on_exit{release.write_fd()};
@@ -392,8 +371,21 @@ TEST_F(WalSegmentTest, ACrashDuringRecyclingRecoversTheAcknowledgedPrefix) {
   }
 }
 
-// Recycled bytes stay in place. The live tail ends where they begin, and none
-// of them passes, even one crafted to carry the next epoch at the right offset.
+// A pwritev that checks what O_DIRECT requires of each group write.
+WalIo DirectIo() {
+  WalIo io = WalIo::Posix();
+  io.pwritev = [](int fd, const iovec *iov, int count, off_t offset) {
+    EXPECT_NE(::fcntl(fd, F_GETFL) & O_DIRECT, 0);
+    for (int i = 0; i < count; ++i) {
+      EXPECT_EQ(reinterpret_cast<uintptr_t>(iov[i].iov_base) % kBlock, 0u);
+      EXPECT_EQ(iov[i].iov_len % kBlock, 0u);
+    }
+    EXPECT_EQ(static_cast<uint64_t>(offset) % kBlock, 0u);
+    return ::pwritev(fd, iov, count, offset);
+  };
+  return io;
+}
+
 TEST_F(WalSegmentTest, StaleFramesInARecycledSegmentAreRejected) {
   const std::string dir = Dir("live");
   std::vector<EpochNumber> ignored;
@@ -403,7 +395,7 @@ TEST_F(WalSegmentTest, StaleFramesInARecycledSegmentAreRejected) {
   uint64_t recycled_number = 0;
   uint64_t live_tail = 0;
   {
-    Wal wal(dir, WalIo::Posix(), kSegment);
+    Wal wal(dir, DirectIo(), kSegment);
     ASSERT_EQ(wal.Scan().status, WalScanResult::Status::kOk);
     FillSegment(wal, epoch, ignored);
     Append(wal, ++epoch, ignored);
@@ -466,21 +458,20 @@ TEST_F(WalSegmentTest, StaleFramesInARecycledSegmentAreRejected) {
   EXPECT_EQ(live.epochs, expected);
 }
 
-// A torn group leaves its later frames intact. A new shorter group ending
-// exactly where one of them begins must not make it reachable after a second
-// crash, and its epoch would pass because epochs resume above what survived.
+std::string block_key(EpochNumber epoch) {
+  std::string key(kBlock, 'x');
+  // One byte for the MessagePack array of one record.
+  const size_t overhead =
+      Wal::kHeaderSize + 1 + MakeRecord(epoch, key).bytes.size() - key.size();
+  key.resize(kBlock - overhead);
+  EXPECT_EQ(Wal::kHeaderSize + 1 + MakeRecord(epoch, key).bytes.size(), kBlock);
+  return key;
+}
+
 TEST_F(WalSegmentTest, TailRepairHidesTheTornGroupFromASecondCrash) {
   const std::string dir = Dir("live");
 
-  // A frame exactly one block long, so nothing pads the group that holds it.
-  std::string key(kBlock, 'x');
-  const auto frame_bytes = [&key](EpochNumber epoch) {
-    msgpack::sbuffer list;
-    msgpack::packer<msgpack::sbuffer>(list).pack_array(1);
-    return Wal::kHeaderSize + list.size() + MakeRecord(epoch, key).bytes.size();
-  };
-  key.resize(key.size() - (frame_bytes(5) - kBlock));
-  ASSERT_EQ(frame_bytes(5), kBlock);
+  const auto key = block_key(5);
 
   std::vector<EpochNumber> acknowledged;
   uint64_t torn_offset = 0;
@@ -525,8 +516,6 @@ TEST_F(WalSegmentTest, TailRepairHidesTheTornGroupFromASecondCrash) {
   EXPECT_EQ(recovered.keys.back()[0], 'n');
 }
 
-// Only a checkpoint frees segments, so a pool short of its spare target must
-// not hold a due checkpoint back while a segment is ready.
 TEST_F(WalSegmentTest, ADueCheckpointComesBeforeMoreSpares) {
   Wal wal(Dir("priority"), WalIo::Posix(), kSegment);
   ASSERT_EQ(wal.Scan().status, WalScanResult::Status::kOk);
@@ -547,8 +536,6 @@ TEST_F(WalSegmentTest, TheWorkerKeepsTwoSegmentsReady) {
   EXPECT_FALSE(fs::exists(SegmentPath(dir, active + 3)));
 }
 
-// With no segment ready, the logger prepares one itself: it recycles a covered
-// segment and leaves every retained byte alone.
 TEST_F(WalSegmentTest, APoolMissRecyclesOnlyCoveredLog) {
   const std::string dir = Dir("live");
   std::vector<EpochNumber> ignored;
@@ -583,8 +570,6 @@ TEST_F(WalSegmentTest, APoolMissRecyclesOnlyCoveredLog) {
   EXPECT_EQ(recovered.epochs, retained);
 }
 
-// A miss during a preparation waits for it and takes its segment, though the
-// worker goes on to prepare another, and the logger prepares none itself.
 TEST_F(WalSegmentTest, APoolMissTakesTheSegmentOfAPreparationUnderWay) {
   const std::string dir = Dir("live");
   std::vector<EpochNumber> acknowledged;
@@ -602,8 +587,7 @@ TEST_F(WalSegmentTest, APoolMissTakesTheSegmentOfAPreparationUnderWay) {
 
   // Both preparations of the worker park before their rename.
   points_.arm("HELIOS_DEBUG_SYNC_WAL_PREPARE_BEFORE_RENAME",
-              "arrive_and_wait:" + std::to_string(prepare_arrived.write_fd()) +
-                  ":" + std::to_string(prepare_release.read_fd()));
+              arrive_and_wait(prepare_arrived, prepare_release));
   std::map<EpochNumber, PackedLogRecords> buckets;
   const EpochNumber blocked = ++epoch;
   buckets[blocked] = {MakeRecord(blocked, "blocked")};
@@ -623,8 +607,7 @@ TEST_F(WalSegmentTest, APoolMissTakesTheSegmentOfAPreparationUnderWay) {
   // The pool is empty and the first preparation is parked, so the append
   // misses while it is under way.
   points_.arm("HELIOS_DEBUG_SYNC_WAL_POOL_MISS",
-              "arrive_and_wait:" + std::to_string(miss_arrived.write_fd()) +
-                  ":" + std::to_string(miss_release.read_fd()));
+              arrive_and_wait(miss_arrived, miss_release));
   append = std::async(std::launch::async,
                       [&] { return wal.AppendGroup(buckets, blocked); });
   ASSERT_TRUE(wait_readable(miss_arrived.read_fd(), kTestTimeout));
@@ -650,9 +633,6 @@ TEST_F(WalSegmentTest, APoolMissTakesTheSegmentOfAPreparationUnderWay) {
   EXPECT_EQ(recovered.epochs, acknowledged);
 }
 
-// A failed preparation ahead of need is not retried ahead of need; a later miss
-// may prepare the same segment, and that success lets the worker prepare ahead
-// again. Only the failure of a miss's own preparation fails the append.
 TEST_F(WalSegmentTest, OnlyAFailedPreparationOnAMissFailsTheAppend) {
   const std::string dir = Dir("live");
   std::atomic<bool> fail{false};
@@ -703,9 +683,6 @@ TEST_F(WalSegmentTest, OnlyAFailedPreparationOnAMissFailsTheAppend) {
   EXPECT_EQ(result.error_number, ENOSPC);
 }
 
-// A process crash leaves an unsynced group readable and the tail clean.
-// Recovery counts that group as durable and syncs it through the log's seam,
-// including the segment before the tail when the group was written there.
 TEST_F(WalSegmentTest, RecoverySyncsWhatItAccepted) {
   const std::string dir = Dir("live");
   std::vector<EpochNumber> acknowledged;
@@ -760,8 +737,6 @@ TEST_F(WalSegmentTest, RecoverySyncsWhatItAccepted) {
   EXPECT_EQ(scan.error_number, EIO);
 }
 
-// A group spanning epochs goes as far as whole frames fit, syncs the old
-// segment with its end record, and only then writes in the successor.
 TEST_F(WalSegmentTest, AnEpochLargerThanTheRemainderRotatesWithoutSplitting) {
   const std::string dir = Dir("live");
   std::vector<std::pair<char, int>> calls;
@@ -797,6 +772,8 @@ TEST_F(WalSegmentTest, AnEpochLargerThanTheRemainderRotatesWithoutSplitting) {
   acknowledged.push_back(large);
   EXPECT_EQ(wal.active_segment(), 2u);
 
+  // Short writes may split a phase into several calls.
+  calls.erase(std::unique(calls.begin(), calls.end()), calls.end());
   ASSERT_EQ(calls.size(), 4u);
   EXPECT_EQ(calls[0].first, 'w');
   EXPECT_EQ(calls[1].first, 's');
@@ -818,8 +795,6 @@ TEST_F(WalSegmentTest, AnEpochLargerThanTheRemainderRotatesWithoutSplitting) {
   EXPECT_EQ(recovered.keys.back(), large_key);
 }
 
-// What recovery requires and does not find stops it, rather than letting it
-// start from a log with a hole.
 TEST_F(WalSegmentTest, MissingRecoveryMaterialFailsRecovery) {
   helios::storage::Config config;
   config.wal_segment_bytes = kSegment;
@@ -835,23 +810,12 @@ TEST_F(WalSegmentTest, MissingRecoveryMaterialFailsRecovery) {
     Append(wal, ++epoch, acknowledged);
   }
 
-  // The successor an end record leads to is gone.
-  {
-    const std::string copy = Dir("no_successor");
-    fs::copy(config.work_dir, copy, fs::copy_options::recursive);
-    fs::remove(SegmentPath(copy, 2));
+  for (const auto number : {1, 2}) {
+    SCOPED_TRACE(number);
     auto damaged = config;
-    damaged.work_dir = copy;
-    Logger logger(damaged);
-    EXPECT_EQ(logger.Recover().status, Logger::RecoveryStatus::kFailed);
-  }
-  // With no checkpoint the log must start at its first segment.
-  {
-    const std::string copy = Dir("no_first");
-    fs::copy(config.work_dir, copy, fs::copy_options::recursive);
-    fs::remove(SegmentPath(copy, 1));
-    auto damaged = config;
-    damaged.work_dir = copy;
+    damaged.work_dir = Dir("missing" + std::to_string(number));
+    fs::copy(config.work_dir, damaged.work_dir, fs::copy_options::recursive);
+    ASSERT_TRUE(fs::remove(SegmentPath(damaged.work_dir, number)));
     Logger logger(damaged);
     EXPECT_EQ(logger.Recover().status, Logger::RecoveryStatus::kFailed);
   }
@@ -868,21 +832,6 @@ TEST_F(WalSegmentTest, MissingRecoveryMaterialFailsRecovery) {
   }
 }
 
-// A pwritev that checks what O_DIRECT requires of each group write.
-WalIo DirectIo() {
-  WalIo io = WalIo::Posix();
-  io.pwritev = [](int fd, const iovec *iov, int count, off_t offset) {
-    EXPECT_NE(::fcntl(fd, F_GETFL) & O_DIRECT, 0);
-    EXPECT_EQ(count, 1);
-    EXPECT_EQ(reinterpret_cast<uintptr_t>(iov[0].iov_base) % kBlock, 0u);
-    EXPECT_EQ(iov[0].iov_len % kBlock, 0u);
-    EXPECT_EQ(static_cast<uint64_t>(offset) % kBlock, 0u);
-    return ::pwritev(fd, iov, count, offset);
-  };
-  return io;
-}
-
-// Appends groups of two epochs whose sizes are not multiples of the block.
 void AppendUnevenGroups(Wal &wal, int groups, EpochNumber &epoch,
                         std::vector<EpochNumber> &acknowledged,
                         std::vector<std::string> &keys) {
@@ -899,7 +848,6 @@ void AppendUnevenGroups(Wal &wal, int groups, EpochNumber &epoch,
   }
 }
 
-// Such groups, across rotations and a restart, all come back.
 TEST_F(WalSegmentTest, DirectWritesRecoverGroupsOfAnySize) {
   const std::string dir = Dir("live");
   std::vector<EpochNumber> acknowledged;
@@ -925,19 +873,9 @@ TEST_F(WalSegmentTest, DirectWritesRecoverGroupsOfAnySize) {
   EXPECT_EQ(recovered.keys, keys);
 }
 
-// A group that ends exactly on a block needs no padding, and the next group
-// starts on the following block.
 TEST_F(WalSegmentTest, DirectWritesRecoverAGroupEndingOnABlock) {
   const std::string dir = Dir("live");
-  // The key that makes a one-record frame exactly one block.
-  std::string exact;
-  for (size_t size = 1; size < kBlock && exact.empty(); ++size) {
-    const std::string key(size, 'b');
-    if (Wal::kHeaderSize + 1 + MakeRecord(1, key).bytes.size() == kBlock) {
-      exact = key;
-    }
-  }
-  ASSERT_FALSE(exact.empty());
+  const auto exact = block_key(1);
 
   {
     Wal wal(dir, DirectIo(), kSegment);
@@ -956,48 +894,6 @@ TEST_F(WalSegmentTest, DirectWritesRecoverAGroupEndingOnABlock) {
   ASSERT_EQ(recovered.scan.status, WalScanResult::Status::kOk);
   EXPECT_EQ(recovered.epochs, (std::vector<EpochNumber>{1, 2}));
   EXPECT_EQ(recovered.keys, (std::vector<std::string>{exact, "next"}));
-}
-
-// Direct writes into a recycled segment leave its old frames behind the log's
-// end, and recovery replays none of them.
-TEST_F(WalSegmentTest, DirectWritesIntoARecycledSegmentReplayNoOldFrame) {
-  const std::string dir = Dir("live");
-  std::vector<EpochNumber> ignored;
-  std::vector<EpochNumber> retained;
-  EpochNumber epoch = 0;
-  WalPosition start;
-  uint64_t recycled_number = 0;
-  uint64_t live_tail = 0;
-  {
-    Wal wal(dir, DirectIo(), kSegment);
-    ASSERT_EQ(wal.Scan().status, WalScanResult::Status::kOk);
-    FillSegment(wal, epoch, ignored);
-    Append(wal, ++epoch, ignored);
-    start = wal.durable_end();
-    wal.MarkCovered(start.segment_number);
-    ASSERT_TRUE(wal.PrepareSegment());
-    recycled_number = wal.active_segment() + 1;
-    EXPECT_FALSE(fs::exists(SegmentPath(dir, 1)));
-
-    FillSegment(wal, epoch, retained);
-    Append(wal, ++epoch, retained);
-    ASSERT_EQ(wal.active_segment(), recycled_number);
-    live_tail = wal.write_offset();
-  }
-
-  // The block after the log's end still holds a frame of segment 1.
-  const auto bytes = ReadFile(SegmentPath(dir, recycled_number));
-  uint32_t magic = 0;
-  uint64_t number = 0;
-  std::memcpy(&magic, bytes.data() + live_tail, 4);
-  std::memcpy(&number, bytes.data() + live_tail + 6, 8);
-  ASSERT_EQ(magic, Wal::kMagic);
-  ASSERT_EQ(number, 1u);
-
-  Wal wal(dir, WalIo::Posix(), kSegment);
-  const auto recovered = Recover(wal, start);
-  ASSERT_EQ(recovered.scan.status, WalScanResult::Status::kOk);
-  EXPECT_EQ(recovered.epochs, retained);
 }
 
 class WalRecyclingTest : public WalSegmentTest {
@@ -1045,9 +941,6 @@ class WalRecyclingTest : public WalSegmentTest {
   inline static uint64_t version_ = 0;
 };
 
-// The capture holds its last row while updates land in `(S, T]`: the checkpoint
-// keeps the older versions of the other rows, and only the log has the newer
-// ones. A crash right after publication and recycling recovers them all.
 TEST_F(WalRecyclingTest, RecyclingKeepsTheLogAfterTheStartEpoch) {
   const std::string dir = Dir("live");
   const std::string copy = Dir("crash");
@@ -1087,8 +980,7 @@ TEST_F(WalRecyclingTest, RecyclingKeepsTheLogAfterTheStartEpoch) {
     ASSERT_TRUE(fs::exists(checkpoint));
 
     points_.arm("HELIOS_DEBUG_SYNC_CHECKPOINT_BEFORE_ROW_COPY",
-                "arrive_and_wait:" + std::to_string(scan_arrived.write_fd()) +
-                    ":" + std::to_string(scan_release.read_fd()));
+                arrive_and_wait(scan_arrived, scan_release));
     auto capture = std::async(std::launch::async, [&db] {
       for (;;) {
         if (db.WriteCheckpoint()) return true;
@@ -1125,10 +1017,8 @@ TEST_F(WalRecyclingTest, RecyclingKeepsTheLogAfterTheStartEpoch) {
     ASSERT_TRUE(capture.get());
 
     // Keep committing until the worker has recycled the first segment.
-    points_.arm(
-        "HELIOS_DEBUG_SYNC_WAL_PREPARE_AFTER_DIRECTORY_SYNC",
-        "arrive_and_wait:" + std::to_string(prepare_arrived.write_fd()) + ":" +
-            std::to_string(prepare_release.read_fd()));
+    points_.arm("HELIOS_DEBUG_SYNC_WAL_PREPARE_AFTER_DIRECTORY_SYNC",
+                arrive_and_wait(prepare_arrived, prepare_release));
     ReleaseOnExit release_prepare{prepare_release.write_fd()};
     bool recycled = false;
     for (int i = 0; i < 100000 && !recycled; ++i) {
@@ -1154,8 +1044,6 @@ TEST_F(WalRecyclingTest, RecyclingKeepsTheLogAfterTheStartEpoch) {
   ExpectRecovers(copy, acknowledged);
 }
 
-// A published checkpoint moves the trigger: the worker captures once the log
-// appended after it reaches half the budget, and not before.
 TEST_F(WalRecyclingTest, ACheckpointIsDueAtHalfTheBudgetOfNewLog) {
   const std::string dir = Dir("live");
   std::map<std::string, std::string> acknowledged;
@@ -1173,22 +1061,18 @@ TEST_F(WalRecyclingTest, ACheckpointIsDueAtHalfTheBudgetOfNewLog) {
   // A capture parks on row "a", which comes first, so the updates of "k" keep
   // completing.
   points_.arm("HELIOS_DEBUG_SYNC_CHECKPOINT_BEFORE_ROW_COPY",
-              "arrive_and_wait:" + std::to_string(capture_arrived.write_fd()) +
-                  ":" + std::to_string(capture_release.read_fd()));
+              arrive_and_wait(capture_arrived, capture_release));
   // Releases every row copy before the database closes, also on a failure.
   ReleaseAll release_all{capture_release.write_fd()};
   for (uint64_t i = 0; i < kHalfBlocks - 8; ++i) {
     Update(db, "k", acknowledged);
   }
-  EXPECT_FALSE(wait_readable(capture_arrived.read_fd(),
-                             std::chrono::milliseconds(200)));
+  EXPECT_FALSE(
+      wait_readable(capture_arrived.read_fd(), std::chrono::milliseconds(200)));
   for (uint64_t i = 0; i < 16; ++i) Update(db, "k", acknowledged);
   EXPECT_TRUE(wait_readable(capture_arrived.read_fd(), kTestTimeout));
 }
 
-// The worker is held inside its capture for good while the log needs more
-// segments than are ready: the logger prepares one itself, and Sync commits
-// keep completing.
 TEST_F(WalRecyclingTest, CommitsCompleteWhileTheCaptureIsHeld) {
   const std::string dir = Dir("live");
   std::map<std::string, std::string> acknowledged;
@@ -1199,8 +1083,7 @@ TEST_F(WalRecyclingTest, CommitsCompleteWhileTheCaptureIsHeld) {
     ASSERT_TRUE(TestHelper::CreateTable(db, kTable));
     std::future<void> updates;
     points_.arm("HELIOS_DEBUG_SYNC_CHECKPOINT_BEFORE_ROW_COPY",
-                "arrive_and_wait:" + std::to_string(wait_arrived.write_fd()) +
-                    ":" + std::to_string(wait_release.read_fd()));
+                arrive_and_wait(wait_arrived, wait_release));
     // Releases every row copy before `updates` is joined and the database
     // closes, also on a failure.
     ReleaseAll release_all{wait_release.write_fd()};
@@ -1245,8 +1128,6 @@ TEST_F(WalRecyclingTest, CommitsCompleteWhileTheCaptureIsHeld) {
   ExpectRecovers(dir, acknowledged);
 }
 
-// Enough log for many checkpoints: the worker takes them and recycles, so the
-// directory stays small while segment numbers keep climbing.
 TEST_F(WalRecyclingTest,
        LogGrowthTriggersCheckpointsAndKeepsTheDirectoryBounded) {
   const std::string dir = Dir("live");

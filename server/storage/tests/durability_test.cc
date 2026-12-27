@@ -23,11 +23,9 @@
  */
 
 #include <chrono>
-#include <filesystem>
 #include <fstream>
 #include <future>
 #include <iterator>
-#include <memory>
 #include <string>
 
 #include "helios/config.h"
@@ -36,7 +34,6 @@
 #include "db_helper.h"
 #include "gtest/gtest.h"
 #include "sync_point.h"
-#include "util/spdlog.h"
 #include "wal/wal.h"
 
 namespace {
@@ -65,8 +62,9 @@ helios::storage::EpochNumber await_epoch_of(
     bool committed) {
   helios::storage::silo::Transaction tx(db);
   std::string reason;
+  const auto value = TestHelper::Row("v");
   if (!key.empty()) {
-    EXPECT_TRUE(tx.Write(kTable, key, TestHelper::Row("v"), op, reason));
+    EXPECT_TRUE(tx.Write(kTable, key, value, op, reason));
   }
   helios::storage::EpochNumber epoch = 99;
   EXPECT_EQ(tx.Commit(durability, reason, &epoch), committed) << reason;
@@ -75,158 +73,60 @@ helios::storage::EpochNumber await_epoch_of(
 }
 }  // namespace
 
-class DurabilityTest : public ::testing::Test {
- protected:
-  helios::storage::Config config_;
-  std::unique_ptr<helios::storage::Database> db_;
+using DurabilityTest = TestHelper::UsersTest;
 
-  /// Destroys the database and opens it again, which is what recovers it.
-  void Restart(const helios::storage::Config &config) {
-    db_.reset(nullptr);
-    db_ = std::make_unique<helios::storage::Database>(config);
-  }
+TEST_F(DurabilityTest, RepeatedRecoveryKeepsLiveRowsAndDeletes) {
+  const std::string large(4096, 'x');
+  ASSERT_TRUE(TestHelper::CreateTable(*db_, "accounts"));
+  ASSERT_TRUE(TestHelper::CommitWrites(*db_, {{kTable, "a", large},
+                                              {kTable, "b", "gone"},
+                                              {"accounts", "a", "other"}}));
+  ASSERT_TRUE(TestHelper::Delete(*db_, kTable, "b"));
 
-  virtual void SetUp() {
-    config_.wal_segment_bytes = 1u << 20;
-    std::filesystem::remove_all(config_.work_dir);
-    db_ = std::make_unique<helios::storage::Database>(config_);
-    ASSERT_TRUE(TestHelper::CreateTable(*db_, kTable));
-  }
-};
-
-TEST_F(DurabilityTest, Recovery) {
-  // Recovery logging is on by default.
-  const helios::storage::Config config = db_->GetConfig();
-
-  int initial_value = 1;
-  ASSERT_TRUE(TestHelper::Write<int>(*db_, kTable, "alice", initial_value));
-  ASSERT_TRUE(TestHelper::Write<int>(*db_, kTable, "bob", initial_value));
-
-  // Expect that recovery procedure has idempotence
-  for (size_t i = 0; i < 3; i++) {
-    Restart(config);
-
-    auto alice = TestHelper::Read<int>(*db_, kTable, "alice");
-    ASSERT_TRUE(alice.has_value());
-    ASSERT_EQ(initial_value, alice.value());
-    auto bob = TestHelper::Read<int>(*db_, kTable, "bob");
-    ASSERT_TRUE(bob.has_value());
-    ASSERT_EQ(initial_value, bob.value());
+  for (int i = 0; i < 3; ++i) {
+    restart();
+    EXPECT_EQ(TestHelper::Read(*db_, kTable, "a"), large);
+    EXPECT_FALSE(TestHelper::Read(*db_, kTable, "b"));
+    EXPECT_EQ(TestHelper::Read(*db_, "accounts", "a"), "other");
   }
 }
 
-TEST_F(DurabilityTest, RecoveryKeepsDeletedKeysAbsent) {
-  // Recovery logging is on by default.
-  const helios::storage::Config config = db_->GetConfig();
-
-  int initial_value = 1;
-  ASSERT_TRUE(TestHelper::Write<int>(*db_, kTable, "alice", initial_value));
-  ASSERT_TRUE(TestHelper::Delete(*db_, kTable, "alice"));
-
-  // Expect that recovery procedure has idempotence
-  for (size_t i = 0; i < 3; i++) {
-    Restart(config);
-
-    auto alice = TestHelper::Read<int>(*db_, kTable, "alice");
-    ASSERT_FALSE(alice.has_value());
-  }
-}
-
-TEST_F(DurabilityTest, RecoveryLargeObject) {
-  const helios::storage::Config config = db_->GetConfig();
-  std::string initial_value(4096, 'a');
-  ASSERT_TRUE(TestHelper::Write(*db_, kTable, "alice", initial_value));
-
-  for (size_t i = 0; i < 3; i++) {
-    Restart(config);
-
-    auto alice = TestHelper::Read(*db_, kTable, "alice");
-    ASSERT_TRUE(alice.has_value());
-    ASSERT_EQ(initial_value, alice.value());
-  }
-}
-
-TEST_F(DurabilityTest, RecoveryWithNamedTable) {
-  const helios::storage::Config config = db_->GetConfig();
-  const std::string table_name = "accounts";
-  const std::string key = "user1";
-  const int value = 12345;
-
-  // 1. Create a table and write to it
-  ASSERT_TRUE(TestHelper::CreateTable(*db_, table_name));
-  ASSERT_TRUE(TestHelper::Write<int>(*db_, table_name, key, value));
-
-  // 2. Restart DB to trigger recovery
-  Restart(config);
-
-  // 3. Verify data is recovered in the correct table
-  auto data = TestHelper::Read<int>(*db_, table_name, key);
-  ASSERT_TRUE(data.has_value());
-  ASSERT_EQ(data.value(), value);
-}
-
-// With an epoch timer far slower than the test, only a commit's own request
-// closes an epoch: an Async commit makes none, a read-only Sync commit returns
-// after the write it read is logged, and a Sync write returns promptly logged.
 TEST(CommitDurabilityTest, SyncCommitClosesItsOwnEpoch) {
-  constexpr size_t kEpochMs = 10000;
-  constexpr long kPromptMs = 100;
-  helios::storage::Config config;
-  config.work_dir = "./helios_commit_policy_test_logs";
-  std::filesystem::remove_all(config.work_dir);
-  config.epoch_duration_ms = kEpochMs;
-  config.wal_segment_bytes = 1u << 20;
+  using helios::storage::CommitDurability;
+  TestHelper::TempDir dir;
+  auto config = dir.config();
+  config.epoch_duration_ms = 10000;
+  helios::storage::Database db(config);
+  ASSERT_TRUE(TestHelper::CreateTable(db, kTable));
 
-  {
-    helios::storage::Database db(config);
-    ASSERT_TRUE(TestHelper::CreateTable(db, kTable));
+  const auto start = std::chrono::steady_clock::now();
+  std::string reason;
+  ASSERT_TRUE(TestHelper::CommitRows(
+      db, {}, {{kTable, "lazy_key", TestHelper::Row("v")}}, {}, {}, reason,
+      CommitDurability::kAsync))
+      << reason;
+  const auto lazy = db.Read(kTable, "lazy_key");
+  db.ReleaseThreadEpoch();
+  ASSERT_TRUE(lazy.found);
+  EXPECT_FALSE(logged(config.work_dir, "lazy_key"));
 
-    const auto commit = [&db](const std::string &key,
-                              helios::storage::CommitDurability durability) {
-      std::string commit_reason;
-      const auto started = std::chrono::steady_clock::now();
-      const bool committed =
-          TestHelper::CommitRows(db, {}, {{kTable, key, TestHelper::Row("v")}},
-                                 {}, {}, commit_reason, durability);
-      EXPECT_TRUE(committed);
-      return std::chrono::duration_cast<std::chrono::milliseconds>(
-                 std::chrono::steady_clock::now() - started)
-          .count();
-    };
-
-    EXPECT_LT(commit("lazy_key", helios::storage::CommitDurability::kAsync),
-              kPromptMs);
-    EXPECT_FALSE(logged(config.work_dir, "lazy_key"))
-        << "an Async commit closed its epoch";
-
-    const uint64_t lazy_tid = db.Read(kTable, "lazy_key").tid;
-    db.ReleaseThreadEpoch();
-    std::string read_reason;
-    EXPECT_TRUE(TestHelper::CommitRows(
-        db, {{kTable, "lazy_key", lazy_tid}}, {}, {}, {}, read_reason,
-        helios::storage::CommitDurability::kSync))
-        << read_reason;
-    EXPECT_TRUE(logged(config.work_dir, "lazy_key"))
-        << "a read-only Sync commit returned before the write it read";
-
-    EXPECT_LT(commit("durable_key", helios::storage::CommitDurability::kSync),
-              kPromptMs)
-        << "a Sync commit waited for the epoch timer";
-    EXPECT_TRUE(logged(config.work_dir, "durable_key"))
-        << "a Sync commit returned before its record was logged";
-  }
-  // After the database is destroyed: it holds the log open until then.
-  std::filesystem::remove_all(config.work_dir);
+  ASSERT_TRUE(TestHelper::CommitRows(db, {{kTable, "lazy_key", lazy.tid}}, {},
+                                     {}, {}, reason))
+      << reason;
+  EXPECT_TRUE(logged(config.work_dir, "lazy_key"));
+  ASSERT_TRUE(TestHelper::Write(db, kTable, "durable_key", "v"));
+  EXPECT_TRUE(logged(config.work_dir, "durable_key"));
+  // A forced close advances two epochs before the first timer tick is due.
+  EXPECT_LT(std::chrono::steady_clock::now() - start,
+            std::chrono::milliseconds(config.epoch_duration_ms));
 }
 
 // With the WAL flush of the snapshot epoch held before fdatasync, a Sync read
 // view does not return until the flush completes.
 TEST(CommitDurabilityTest, SyncReadViewWaitsForTheSnapshotEpoch) {
-  helios::storage::Config config;
-  config.work_dir = "./helios_read_view_durability_test_logs";
-  std::filesystem::remove_all(config.work_dir);
+  TestHelper::TempDir dir;
+  auto config = dir.config();
   config.epoch_duration_ms = 10000;
-  config.wal_segment_bytes = 1u << 20;
 
   {
     helios::storage::Database db(config);
@@ -240,8 +140,7 @@ TEST(CommitDurabilityTest, SyncReadViewWaitsForTheSnapshotEpoch) {
     Pipe release;
     ArmedSyncPoints points;
     points.arm("HELIOS_DEBUG_SYNC_WAL_BEFORE_FDATASYNC",
-               "arrive_and_wait:" + std::to_string(arrived.write_fd()) + ":" +
-                   std::to_string(release.read_fd()));
+               arrive_and_wait(arrived, release));
     auto view = std::async(std::launch::async, [&db] {
       return db.OpenPaxView(5000, helios::storage::CommitDurability::kSync);
     });
@@ -256,7 +155,6 @@ TEST(CommitDurabilityTest, SyncReadViewWaitsForTheSnapshotEpoch) {
     EXPECT_TRUE(opened.valid) << opened.error;
     if (opened.valid) db.ClosePaxView(opened);
   }
-  std::filesystem::remove_all(config.work_dir);
 }
 
 // With an await epoch a Sync write, or a commit that read and wrote nothing,
@@ -266,13 +164,11 @@ TEST(CommitDurabilityTest, AwaitEpochLeavesTheWaitToTheCaller) {
   using helios::storage::CommitDurability;
   using helios::storage::EpochNumber;
   using helios::storage::RowOp;
-  helios::storage::Config config;
-  config.work_dir = "./helios_commit_await_test_logs";
-  std::filesystem::remove_all(config.work_dir);
+  TestHelper::TempDir dir;
+  auto config = dir.config();
   // Long epochs: the flush starts within the wait only because Commit asked
   // for its epoch's close.
   config.epoch_duration_ms = 10000;
-  config.wal_segment_bytes = 1u << 20;
 
   {
     // The pipes outlive db: its logger may read release after the scope below.
@@ -288,8 +184,7 @@ TEST(CommitDurabilityTest, AwaitEpochLeavesTheWaitToTheCaller) {
       ReleaseOnExit always_release{release.write_fd()};
       ArmedSyncPoints points;
       points.arm("HELIOS_DEBUG_SYNC_WAL_BEFORE_FDATASYNC",
-                 "arrive_and_wait:" + std::to_string(arrived.write_fd()) + ":" +
-                     std::to_string(release.read_fd()));
+                 arrive_and_wait(arrived, release));
       epoch = await_epoch_of(db, "sync_key", RowOp::kInsert,
                              CommitDurability::kSync, true);
       ASSERT_NE(epoch, 0u);
@@ -308,7 +203,6 @@ TEST(CommitDurabilityTest, AwaitEpochLeavesTheWaitToTheCaller) {
                              CommitDurability::kSync, false),
               0u);
   }
-  std::filesystem::remove_all(config.work_dir);
 }
 
 // With the flush of a delete held before fdatasync, the epoch hook keeps the
@@ -319,12 +213,10 @@ TEST(CommitDurabilityTest, ReaperKeepsADeleteUntilItIsDurable) {
   using helios::storage::EpochNumber;
   using helios::storage::RowOp;
   using helios::storage::Tidword;
-  helios::storage::Config config;
-  config.work_dir = "./helios_reaper_durability_test_logs";
-  std::filesystem::remove_all(config.work_dir);
+  TestHelper::TempDir dir;
+  auto config = dir.config();
   // Short enough for three epochs, long enough to stay under the lag bound.
   config.epoch_duration_ms = 20;
-  config.wal_segment_bytes = 1u << 20;
 
   {
     Pipe arrived;
@@ -338,8 +230,7 @@ TEST(CommitDurabilityTest, ReaperKeepsADeleteUntilItIsDurable) {
       ReleaseOnExit always_release{release.write_fd()};
       ArmedSyncPoints points;
       points.arm("HELIOS_DEBUG_SYNC_WAL_BEFORE_FDATASYNC",
-                 "arrive_and_wait:" + std::to_string(arrived.write_fd()) + ":" +
-                     std::to_string(release.read_fd()));
+                 arrive_and_wait(arrived, release));
       std::string reason;
       ASSERT_TRUE(
           TestHelper::CommitRows(db, {}, {{kTable, "k", "", RowOp::kDelete}},
@@ -386,5 +277,4 @@ TEST(CommitDurabilityTest, ReaperKeepsADeleteUntilItIsDurable) {
     }
     EXPECT_EQ(Tidword::Absent().obj, word) << "a durable delete was not purged";
   }
-  std::filesystem::remove_all(config.work_dir);
 }

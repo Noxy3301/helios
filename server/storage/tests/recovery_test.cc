@@ -8,7 +8,6 @@
 #include <unistd.h>
 
 #include <chrono>
-#include <filesystem>
 #include <future>
 #include <string>
 #include <vector>
@@ -20,6 +19,7 @@
 #include "db_helper.h"
 #include "sync_point.h"
 #include "wal/wal.h"
+#include "wal_helper.h"
 
 namespace {
 
@@ -27,73 +27,16 @@ constexpr const char *kTable = "recovery_test";
 constexpr const char *kIndex = "idx";
 constexpr auto kTestTimeout = std::chrono::seconds(10);
 
-using helios::storage::wal::LogRecords;
 using helios::storage::wal::Wal;
 using helios::storage::wal::WalScanResult;
 
-// A scan's result and the records it replayed.
-struct RecordScan : WalScanResult {
-  LogRecords records;
-};
-
-RecordScan ScanRecords(Wal &wal) {
-  RecordScan scan;
-  WalScanResult &result = scan;
-  result = wal.Scan(0, [&scan](const LogRecords &batch) {
-    scan.records.insert(scan.records.end(), batch.begin(), batch.end());
-  });
-  return scan;
-}
-
-// The commit path is what query layer traffic takes, and what it writes
-// to the log is only observable after the instance that wrote it is gone:
-// the log is held under an exclusive lock while a Database is open.
 class RecoveryTest : public ::testing::Test {
  protected:
   static void SetUpTestSuite() { keep_sync_facility_armed(); }
 
-  void SetUp() override {
-    std::string pattern =
-        (std::filesystem::temp_directory_path() / "helios_recovery_XXXXXX")
-            .string();
-    std::vector<char> buffer(pattern.begin(), pattern.end());
-    buffer.push_back('\0');
-    ASSERT_NE(::mkdtemp(buffer.data()), nullptr);
-    root_ = buffer.data();
-    work_dir_ = root_ + "/logs";
-  }
-
-  void TearDown() override {
-    std::error_code ec;
-    std::filesystem::remove_all(root_, ec);
-  }
-
-  static constexpr uint64_t kSegmentBytes = 1ull << 20;
-
-  helios::storage::Config MakeConfig() const {
-    helios::storage::Config config;
-    config.epoch_duration_ms = 10;
-    config.work_dir = work_dir_;
-    config.wal_segment_bytes = kSegmentBytes;
-    return config;
-  }
-
-  static bool CommitWrite(helios::storage::Database &db, const std::string &key,
-                          const std::string &value) {
-    std::string commit_reason;
-    return TestHelper::CommitRows(
-        db, {}, {{kTable, key, TestHelper::Row(value)}}, {}, {}, commit_reason);
-  }
-
-  static bool CommitWriteWithIndexEntry(helios::storage::Database &db,
-                                        const std::string &key,
-                                        const std::string &value,
-                                        const std::string &secondary_key) {
-    std::string commit_reason;
-    return TestHelper::CommitRows(
-        db, {}, {{kTable, key, TestHelper::Row(value)}},
-        {{kTable, kIndex, secondary_key, key}}, {}, commit_reason);
-  }
+  TestHelper::TempDir dir_;
+  const helios::storage::Config config_ = dir_.config();
+  ArmedSyncPoints points_;
 
   // Two primary keys under one secondary key: refused only by a UNIQUE index.
   static std::string DuplicateSecondaryKeyReason(
@@ -105,112 +48,72 @@ class RecoveryTest : public ::testing::Test {
         reason));
     return reason;
   }
-
-  static helios::storage::ReadResult Read(helios::storage::Database &db,
-                                          const std::string &key) {
-    auto result = db.Read(kTable, key);
-    db.ReleaseThreadEpoch();
-    if (result.found) result.value = TestHelper::RowPayload(result.value);
-    return result;
-  }
-
-  std::string root_;
-  std::string work_dir_;
-  ArmedSyncPoints points_;
 };
 
 TEST_F(RecoveryTest, ALoggedWriteCarriesTheUnlockedTid) {
   {
-    auto config = MakeConfig();
-    helios::storage::Database db(config);
-    TestHelper::CreateTable(db, kTable);
+    helios::storage::Database db(config_);
+    ASSERT_TRUE(TestHelper::CreateTable(db, kTable));
     ASSERT_TRUE(db.CreateSecondaryIndex(
         kTable, kIndex, helios::storage::IndexConstraint::kNone));
-    ASSERT_TRUE(CommitWriteWithIndexEntry(db, "k", "v1", "s"));
+    ASSERT_TRUE(TestHelper::CommitWrites(db, {{kTable, "k", "v1"}},
+                                         {{kTable, kIndex, "s", "k"}}));
   }
 
-  Wal wal(work_dir_, helios::storage::wal::WalIo::Posix(), kSegmentBytes);
-  auto scan = ScanRecords(wal);
+  Wal wal(config_.work_dir, helios::storage::wal::WalIo::Posix(),
+          config_.wal_segment_bytes);
+  auto scan = TestHelper::scan_records(wal);
   ASSERT_EQ(scan.status, WalScanResult::Status::kOk);
 
-  bool seen_row = false;
-  bool seen_index_entry = false;
-  for (const auto &record : scan.records) {
-    for (const auto &write : record.writes) {
-      if (write.secondary_op == helios::storage::wal::SecondaryIndexOp::kNone) {
-        if (write.key != "k") continue;
-        seen_row = true;
-        EXPECT_EQ(write.buffer, TestHelper::Row("v1"));
-      } else {
-        if (write.key != "s") continue;
-        seen_index_entry = true;
-        EXPECT_EQ(write.secondary_primary_key, "k");
-      }
-      // A word with the lock bit is a write lock held by a transaction that
-      // no longer exists; recovery installs it verbatim and every later reader
-      // and writer of the key waits on it forever.
-      EXPECT_FALSE(write.transaction_id.lock);
-      // A published word always sets latest; the zero word never reaches here.
-      EXPECT_TRUE(write.transaction_id.latest);
-      // The log entry is taken before the unlock, so an epoch that advanced
-      // under the lock would be recorded one epoch behind the frame.
-      EXPECT_EQ(write.transaction_id.epoch, record.epoch);
-    }
+  ASSERT_EQ(scan.records.size(), 1u);
+  const auto &record = scan.records.front();
+  ASSERT_EQ(record.writes.size(), 2u);
+  for (const auto &write : record.writes) {
+    EXPECT_FALSE(write.transaction_id.lock);
+    EXPECT_TRUE(write.transaction_id.latest);
+    EXPECT_EQ(write.transaction_id.epoch, record.epoch);
   }
-  EXPECT_TRUE(seen_row);
-  EXPECT_TRUE(seen_index_entry);
+
+  const auto &first = record.writes.front();
+  const auto &last = record.writes.back();
+  const auto &row = first.key == "k" ? first : last;
+  const auto &entry = first.key == "k" ? last : first;
+  EXPECT_EQ(row.key, "k");
+  EXPECT_EQ(row.buffer, TestHelper::Row("v1"));
+  EXPECT_EQ(row.secondary_op, helios::storage::wal::SecondaryIndexOp::kNone);
+  EXPECT_EQ(entry.key, "s");
+  EXPECT_EQ(entry.secondary_op,
+            helios::storage::wal::SecondaryIndexOp::kInsert);
+  EXPECT_EQ(entry.secondary_primary_key, "k");
 }
 
 TEST_F(RecoveryTest, ARecoveredKeyAcceptsAFurtherWrite) {
   {
-    auto config = MakeConfig();
-    helios::storage::Database db(config);
-    TestHelper::CreateTable(db, kTable);
-    ASSERT_TRUE(CommitWrite(db, "k", "v1"));
+    helios::storage::Database db(config_);
+    ASSERT_TRUE(TestHelper::CreateTable(db, kTable));
+    ASSERT_TRUE(TestHelper::Write(db, kTable, "k", "v1"));
   }
 
-  // Guarded by the assertion above: a locked TID in the log makes the read
-  // and the write below spin rather than fail.
-  {
-    Wal wal(work_dir_, helios::storage::wal::WalIo::Posix(), kSegmentBytes);
-    auto scan = ScanRecords(wal);
-    ASSERT_EQ(scan.status, WalScanResult::Status::kOk);
-    bool seen = false;
-    for (const auto &record : scan.records) {
-      for (const auto &write : record.writes) {
-        if (write.key != "k") continue;
-        seen = true;
-        ASSERT_FALSE(write.transaction_id.lock);
-      }
-    }
-    ASSERT_TRUE(seen) << "the log holds no record of the key";
-  }
-
-  auto config = MakeConfig();
-  helios::storage::Database db(config);
-  TestHelper::CreateTable(db, kTable);
-  const auto recovered = Read(db, "k");
-  EXPECT_TRUE(recovered.found);
-  EXPECT_EQ(recovered.value, "v1");
-
-  ASSERT_TRUE(CommitWrite(db, "k", "v2"));
-  const auto rewritten = Read(db, "k");
-  EXPECT_TRUE(rewritten.found);
-  EXPECT_EQ(rewritten.value, "v2");
+  helios::storage::Database db(config_);
+  const auto recovered = db.Read(kTable, "k");
+  db.ReleaseThreadEpoch();
+  ASSERT_TRUE(recovered.found);
+  EXPECT_FALSE(helios::storage::Tidword(recovered.tid).lock);
+  EXPECT_EQ(recovered.value, TestHelper::Row("v1"));
+  ASSERT_TRUE(TestHelper::Write(db, kTable, "k", "v2"));
+  EXPECT_EQ(TestHelper::Read(db, kTable, "k"), "v2");
 }
 
 TEST_F(RecoveryTest, AnIndexWithoutARecordKeepsItsConstraint) {
   {
-    auto config = MakeConfig();
-    helios::storage::Database db(config);
+    helios::storage::Database db(config_);
     ASSERT_TRUE(TestHelper::CreateTable(db, kTable));
     ASSERT_TRUE(db.CreateSecondaryIndex(
         kTable, kIndex, helios::storage::IndexConstraint::kUnique));
   }
 
   // Nothing was written under the index, so only the catalog can restore it.
-  auto config = MakeConfig();
-  helios::storage::Database db(config);
+  helios::storage::Database db(config_);
   const std::string reason = DuplicateSecondaryKeyReason(db);
   EXPECT_EQ(reason.rfind(helios::storage::kDuplicateSecondaryKeyAbortPrefix, 0),
             0u)
@@ -219,8 +122,7 @@ TEST_F(RecoveryTest, AnIndexWithoutARecordKeepsItsConstraint) {
 
 TEST_F(RecoveryTest, AnIndexDeclaredBeforeTheSchemaSurvives) {
   {
-    auto config = MakeConfig();
-    helios::storage::Database db(config);
+    helios::storage::Database db(config_);
     ASSERT_TRUE(db.CreateTable(kTable));
     ASSERT_TRUE(db.CreateSecondaryIndex(
         kTable, kIndex, helios::storage::IndexConstraint::kUnique));
@@ -229,8 +131,7 @@ TEST_F(RecoveryTest, AnIndexDeclaredBeforeTheSchemaSurvives) {
   }
 
   // The install is what writes the table's first catalog entry.
-  auto config = MakeConfig();
-  helios::storage::Database db(config);
+  helios::storage::Database db(config_);
   const std::string reason = DuplicateSecondaryKeyReason(db);
   EXPECT_EQ(reason.rfind(helios::storage::kDuplicateSecondaryKeyAbortPrefix, 0),
             0u)
@@ -244,18 +145,17 @@ TEST_F(RecoveryTest, EarlyPublicationKeepsTheOriginalWalValue) {
   std::string first_key;
   Tidword first_commit_tid;
   {
-    Database db(MakeConfig());
-    TestHelper::CreateTable(db, kTable);
-    ASSERT_TRUE(CommitWrite(db, "alice", "old"));
-    ASSERT_TRUE(CommitWrite(db, "bob", "old"));
+    Database db(config_);
+    ASSERT_TRUE(TestHelper::CreateTable(db, kTable));
+    ASSERT_TRUE(TestHelper::CommitWrites(
+        db, {{kTable, "alice", "old"}, {kTable, "bob", "old"}}));
     const auto rows = db.ScanPax(kTable, "", "\xff", 0, false);
     db.ReleaseThreadEpoch();
     ASSERT_TRUE(rows.ok);
     ASSERT_EQ(2u, rows.rows.size());
 
     points_.arm("HELIOS_DEBUG_SYNC_SILO_COMMIT_BETWEEN_ROW_INSTALLS",
-                "arrive_and_wait:" + std::to_string(arrived.write_fd()) + ":" +
-                    std::to_string(release.read_fd()));
+                arrive_and_wait(arrived, release));
     auto writer = std::async(std::launch::async, [&] {
       std::string reason;
       return TestHelper::CommitRows(
@@ -287,15 +187,16 @@ TEST_F(RecoveryTest, EarlyPublicationKeepsTheOriginalWalValue) {
     ReleaseOnExit release_before_overwrite_join{release.write_fd()};
     ASSERT_EQ(overwrite.wait_for(kTestTimeout), std::future_status::ready);
     EXPECT_TRUE(overwrite.get());
-    EXPECT_EQ(Read(db, first_key).value, "later");
+    EXPECT_EQ(TestHelper::Read(db, kTable, first_key), "later");
 
     ASSERT_EQ(::write(release.write_fd(), "r", 1), 1);
     ASSERT_EQ(writer.wait_for(kTestTimeout), std::future_status::ready);
     EXPECT_TRUE(writer.get());
   }
 
-  Wal wal(work_dir_, helios::storage::wal::WalIo::Posix(), kSegmentBytes);
-  const auto scan = ScanRecords(wal);
+  Wal wal(config_.work_dir, helios::storage::wal::WalIo::Posix(),
+          config_.wal_segment_bytes);
+  const auto scan = TestHelper::scan_records(wal);
   ASSERT_EQ(scan.status, WalScanResult::Status::kOk);
   size_t batch_values = 0;
   bool found_later = false;
@@ -319,32 +220,32 @@ TEST_F(RecoveryTest, RecoveredRowCountsAreTheLiveRows) {
   constexpr const char *kOther = "recovery_test_other";
   constexpr const char *kEmptied = "recovery_test_emptied";
   {
-    helios::storage::Database db(MakeConfig());
+    helios::storage::Database db(config_);
     ASSERT_TRUE(TestHelper::CreateTable(db, kTable));
     ASSERT_TRUE(TestHelper::CreateTable(db, kOther));
     ASSERT_TRUE(TestHelper::CreateTable(db, kEmptied));
     // No table was replayed, so none has a count.
     EXPECT_TRUE(db.recovered_row_counts().empty());
     for (const char *key : {"k1", "k2", "k3", "k4", "k5"})
-      ASSERT_TRUE(CommitWrite(db, key, "v1"));
-    ASSERT_TRUE(CommitWrite(db, "k2", "v2"));
+      ASSERT_TRUE(TestHelper::Write(db, kTable, key, "v1"));
+    ASSERT_TRUE(TestHelper::Write(db, kTable, "k2", "v2"));
     ASSERT_TRUE(TestHelper::Delete(db, kTable, "k3"));
     ASSERT_TRUE(TestHelper::Write(db, kOther, "a", "x"));
     ASSERT_TRUE(TestHelper::Write(db, kEmptied, "a", "x"));
     ASSERT_TRUE(db.WriteCheckpoint());
     // After the checkpoint: one insert, one delete of a checkpointed row, an
     // update of one, and a row inserted and deleted again.
-    ASSERT_TRUE(CommitWrite(db, "k6", "v1"));
+    ASSERT_TRUE(TestHelper::Write(db, kTable, "k6", "v1"));
     ASSERT_TRUE(TestHelper::Delete(db, kTable, "k1"));
-    ASSERT_TRUE(CommitWrite(db, "k4", "v2"));
-    ASSERT_TRUE(CommitWrite(db, "k7", "v1"));
+    ASSERT_TRUE(TestHelper::Write(db, kTable, "k4", "v2"));
+    ASSERT_TRUE(TestHelper::Write(db, kTable, "k7", "v1"));
     ASSERT_TRUE(TestHelper::Delete(db, kTable, "k7"));
     ASSERT_TRUE(TestHelper::Write(db, kOther, "b", "y"));
     ASSERT_TRUE(TestHelper::Delete(db, kEmptied, "a"));
   }
 
   {
-    helios::storage::Database db(MakeConfig());
+    helios::storage::Database db(config_);
     const auto &counts = db.recovered_row_counts();
     // k2, k4, k5, k6
     ASSERT_EQ(counts.count(kTable), 1u);
@@ -354,7 +255,7 @@ TEST_F(RecoveryTest, RecoveredRowCountsAreTheLiveRows) {
     EXPECT_EQ(counts.count(kEmptied), 0u);
     EXPECT_EQ(TestHelper::Scan(db, kTable, "", TestHelper::kMaxKey).size(), 4u);
     // The counts are what recovery found; commits after it do not move them.
-    ASSERT_TRUE(CommitWrite(db, "k8", "v1"));
+    ASSERT_TRUE(TestHelper::Write(db, kTable, "k8", "v1"));
     EXPECT_EQ(db.recovered_row_counts().at(kTable), 4u);
   }
 }

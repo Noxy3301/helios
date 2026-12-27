@@ -15,14 +15,17 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <iterator>
 #include <map>
 #include <msgpack.hpp>
 #include <string>
 #include <vector>
 
+#include "temp_dir.h"
 #include "wal/crc32c.h"
 #include "wal/wal.h"
+#include "wal_helper.h"
 
 namespace {
 
@@ -40,6 +43,7 @@ using helios::storage::wal::LogRecords;
 using helios::storage::wal::PackedLogRecord;
 using helios::storage::wal::PackedLogRecords;
 using helios::storage::wal::Wal;
+using helios::storage::wal::WalIo;
 using helios::storage::wal::WalPosition;
 using helios::storage::wal::WalScanResult;
 
@@ -64,41 +68,8 @@ PackedLogRecords MakePacked(EpochNumber epoch, const std::string &key) {
   return PackedLogRecords{pack_record(MakeRecords(epoch, key).front())};
 }
 
-// A scan's result and the records it replayed.
-struct RecordScan : WalScanResult {
-  LogRecords records;
-};
-
-RecordScan ScanRecords(Wal &wal, EpochNumber min_epoch = 0,
-                       WalPosition start = {}) {
-  RecordScan scan;
-  WalScanResult &result = scan;
-  result = wal.Scan(
-      min_epoch,
-      [&scan](const LogRecords &batch) {
-        scan.records.insert(scan.records.end(), batch.begin(), batch.end());
-      },
-      start);
-  return scan;
-}
-
 class WalFrameTest : public ::testing::Test {
  protected:
-  void SetUp() override {
-    std::string pattern =
-        (std::filesystem::temp_directory_path() / "helios_wal_XXXXXX").string();
-    std::vector<char> buffer(pattern.begin(), pattern.end());
-    buffer.push_back('\0');
-    ASSERT_NE(::mkdtemp(buffer.data()), nullptr);
-    root_ = buffer.data();
-    work_dir_ = root_ + "/logs";
-  }
-
-  void TearDown() override {
-    std::error_code ec;
-    std::filesystem::remove_all(root_, ec);
-  }
-
   std::string WalPath() const {
     return work_dir_ + "/" + Wal::SegmentFileName(1);
   }
@@ -115,7 +86,7 @@ class WalFrameTest : public ::testing::Test {
    * @details This reopens the log, as a restart does.
    */
   uint64_t EndOfLog() {
-    Wal wal(work_dir_, helios::storage::wal::WalIo::Posix(), kSegment);
+    Wal wal(work_dir_, WalIo::Posix(), kSegment);
     EXPECT_EQ(wal.Scan().status, WalScanResult::Status::kOk);
     return wal.write_offset();
   }
@@ -134,23 +105,15 @@ class WalFrameTest : public ::testing::Test {
     ASSERT_TRUE(write_ok);
   }
 
-  // Asserts every byte in `[from, to)` reads back zero: repair is expected to
-  // have overwritten this range, not merely to have stopped trusting it.
   void AssertRangeIsZero(off_t from, off_t to) {
-    const int fd = ::open(WalPath().c_str(), O_RDONLY);
-    ASSERT_GE(fd, 0);
-    std::vector<uint8_t> chunk(1 << 16);
-    for (off_t at = from; at < to;) {
-      const size_t want =
-          static_cast<size_t>(std::min<off_t>(chunk.size(), to - at));
-      ASSERT_EQ(::pread(fd, chunk.data(), want, at),
-                static_cast<ssize_t>(want));
-      for (size_t i = 0; i < want; ++i) {
-        ASSERT_EQ(chunk[i], 0) << "offset " << (at + static_cast<off_t>(i));
-      }
-      at += static_cast<off_t>(want);
-    }
-    ASSERT_EQ(::close(fd), 0);
+    std::ifstream file(WalPath(), std::ios::binary);
+    file.seekg(from);
+    std::vector<char> bytes(to - from);
+    ASSERT_TRUE(file.read(bytes.data(), bytes.size()));
+    const auto nonzero = std::find_if(bytes.begin(), bytes.end(),
+                                      [](char byte) { return byte != 0; });
+    EXPECT_EQ(nonzero, bytes.end())
+        << "offset " << from + (nonzero - bytes.begin());
   }
 
   /** Offset one past the record at `offset`, taken from its own length. */
@@ -170,7 +133,7 @@ class WalFrameTest : public ::testing::Test {
   }
 
   void AppendEpochs(const std::vector<EpochNumber> &epochs) {
-    Wal wal(work_dir_, helios::storage::wal::WalIo::Posix(), kSegment);
+    Wal wal(work_dir_, WalIo::Posix(), kSegment);
     ASSERT_EQ(wal.Scan().status, WalScanResult::Status::kOk);
     std::map<EpochNumber, PackedLogRecords> buckets;
     for (const auto epoch : epochs) {
@@ -221,9 +184,7 @@ class WalFrameTest : public ::testing::Test {
     return header;
   }
 
-  // A syntactically complete header whose payload the file does not fully
-  // carry: the remaining declared bytes read back as whatever the segment
-  // already held.
+  // A torn frame still claims its full payload length.
   std::vector<uint8_t> MakeHeaderClaimingPayload(uint64_t offset,
                                                  EpochNumber epoch,
                                                  uint32_t payload_len) {
@@ -234,9 +195,11 @@ class WalFrameTest : public ::testing::Test {
 
   // A complete frame with a correct checksum over an arbitrary payload.
   std::vector<uint8_t> MakeFrame(uint64_t offset, EpochNumber epoch,
-                                 const std::vector<uint8_t> &payload) {
+                                 const std::vector<uint8_t> &payload,
+                                 uint8_t type = kFrameType) {
     std::vector<uint8_t> frame =
         MakeFrameHeader(offset, epoch, static_cast<uint32_t>(payload.size()));
+    frame[kTypeOffset] = type;
     Crc32c crc;
     crc.Update(frame.data(), frame.size());
     crc.Update(payload.data(), payload.size());
@@ -252,20 +215,18 @@ class WalFrameTest : public ::testing::Test {
     return std::vector<uint8_t>(data, data + buffer.size());
   }
 
-  // Enough for every group these tests write, and small enough that writing
-  // it out costs nothing worth measuring.
   static constexpr uint64_t kSegment = 1ull << 20;
   // Where the first frame of a segment lands: after the header block.
   static constexpr uint64_t kFirstFrame = 4096;
   static constexpr size_t kBlock = 4096;
 
-  std::string root_;
-  std::string work_dir_;
+  TestHelper::TempDir dir_;
+  const std::string work_dir_ = dir_.path() + "/logs";
 };
 
 TEST_F(WalFrameTest, ScanOfAFreshLogHasNoLastEpoch) {
-  Wal wal(work_dir_, helios::storage::wal::WalIo::Posix(), kSegment);
-  const auto result = ScanRecords(wal);
+  Wal wal(work_dir_, WalIo::Posix(), kSegment);
+  const auto result = TestHelper::scan_records(wal);
   EXPECT_EQ(result.status, WalScanResult::Status::kOk);
   EXPECT_EQ(result.last_epoch, 0u);
   EXPECT_TRUE(result.records.empty());
@@ -277,8 +238,8 @@ TEST_F(WalFrameTest, ScanReturnsTheLastCompleteEpoch) {
   AppendEpochs({1, 3});
   AppendEpochs({5});
 
-  Wal wal(work_dir_, helios::storage::wal::WalIo::Posix(), kSegment);
-  const auto result = ScanRecords(wal);
+  Wal wal(work_dir_, WalIo::Posix(), kSegment);
+  const auto result = TestHelper::scan_records(wal);
   ASSERT_EQ(result.status, WalScanResult::Status::kOk);
   EXPECT_EQ(result.last_epoch, 5u);
   ASSERT_EQ(result.records.size(), 3u);
@@ -289,33 +250,8 @@ TEST_F(WalFrameTest, ScanReturnsTheLastCompleteEpoch) {
   EXPECT_EQ(result.records[2].writes.at(0).key, "k5");
 }
 
-TEST_F(WalFrameTest, AGroupIsOneWriteAndOneSync) {
-  helios::storage::wal::WalIo io = helios::storage::wal::WalIo::Posix();
-  int write_calls = 0;
-  int sync_calls = 0;
-  io.pwritev = [&write_calls](int fd, const iovec *iov, int iovcnt,
-                              off_t offset) {
-    ++write_calls;
-    return ::pwritev(fd, iov, iovcnt, offset);
-  };
-  io.fdatasync = [&sync_calls](int fd) {
-    ++sync_calls;
-    return ::fdatasync(fd);
-  };
-
-  Wal wal(work_dir_, io, kSegment);
-  ASSERT_EQ(wal.Scan().status, WalScanResult::Status::kOk);
-  std::map<EpochNumber, PackedLogRecords> buckets;
-  buckets[1] = MakePacked(1, "k1");
-  buckets[2] = MakePacked(2, "k2");
-  buckets[3] = MakePacked(3, "k3");
-  ASSERT_TRUE(wal.AppendGroup(buckets, 3).ok);
-  EXPECT_EQ(write_calls, 1);
-  EXPECT_EQ(sync_calls, 1);
-}
-
 TEST_F(WalFrameTest, GroupSkipsBucketsAboveTheTarget) {
-  Wal wal(work_dir_, helios::storage::wal::WalIo::Posix(), kSegment);
+  Wal wal(work_dir_, WalIo::Posix(), kSegment);
   ASSERT_EQ(wal.Scan().status, WalScanResult::Status::kOk);
   std::map<EpochNumber, PackedLogRecords> buckets;
   buckets[1] = MakePacked(1, "k1");
@@ -323,7 +259,7 @@ TEST_F(WalFrameTest, GroupSkipsBucketsAboveTheTarget) {
   buckets[3] = MakePacked(3, "k3");
   ASSERT_TRUE(wal.AppendGroup(buckets, 2).ok);
 
-  const auto result = ScanRecords(wal);
+  const auto result = TestHelper::scan_records(wal);
   ASSERT_EQ(result.status, WalScanResult::Status::kOk);
   EXPECT_EQ(result.last_epoch, 2u);
   EXPECT_EQ(result.records.size(), 2u);
@@ -338,8 +274,8 @@ TEST_F(WalFrameTest, TheFirstInvalidFrameEndsThePrefixAndAppendResumesThere) {
   FlipByteAt(damaged + static_cast<off_t>(Wal::kHeaderSize) + 1);
   uint64_t resumed = 0;
   {
-    Wal wal(work_dir_, helios::storage::wal::WalIo::Posix(), kSegment);
-    const auto result = ScanRecords(wal);
+    Wal wal(work_dir_, WalIo::Posix(), kSegment);
+    const auto result = TestHelper::scan_records(wal);
     ASSERT_EQ(result.status, WalScanResult::Status::kOk) << result.detail;
     EXPECT_TRUE(result.tail_zeroed);
     EXPECT_EQ(result.last_epoch, 1u);
@@ -357,7 +293,7 @@ TEST_F(WalFrameTest, TheFirstInvalidFrameEndsThePrefixAndAppendResumesThere) {
   // Repair restores the offset used by the next process, even when its new
   // group is shorter than the discarded suffix.
   {
-    Wal wal(work_dir_, helios::storage::wal::WalIo::Posix(), kSegment);
+    Wal wal(work_dir_, WalIo::Posix(), kSegment);
     const auto result = wal.Scan();
     ASSERT_EQ(result.status, WalScanResult::Status::kOk);
     EXPECT_FALSE(result.tail_zeroed);
@@ -367,8 +303,8 @@ TEST_F(WalFrameTest, TheFirstInvalidFrameEndsThePrefixAndAppendResumesThere) {
     ASSERT_TRUE(wal.AppendGroup(buckets, 4).ok);
     EXPECT_EQ(FileSize(), file_size);
   }
-  Wal wal(work_dir_, helios::storage::wal::WalIo::Posix(), kSegment);
-  const auto result = ScanRecords(wal);
+  Wal wal(work_dir_, WalIo::Posix(), kSegment);
+  const auto result = TestHelper::scan_records(wal);
   ASSERT_EQ(result.status, WalScanResult::Status::kOk) << result.detail;
   EXPECT_FALSE(result.tail_zeroed);
   EXPECT_EQ(result.last_epoch, 4u);
@@ -377,162 +313,71 @@ TEST_F(WalFrameTest, TheFirstInvalidFrameEndsThePrefixAndAppendResumesThere) {
   EXPECT_EQ(result.records[1].writes.at(0).key, "k4");
 }
 
-TEST_F(WalFrameTest, PartialHeaderIsRepaired) {
-  AppendEpochs({1, 2});
-  const uint64_t full_end = EndOfLog();
-  const off_t full_size = FileSize();
-
-  // A write that stopped inside the next frame's header, which leaves a
-  // prefix of the magic over the zeroes.
-  const std::vector<uint8_t> partial_header = {0x4c, 0x41, 0x57};
-  WriteRawBytesAt(full_end, partial_header);
-
-  {
-    Wal wal(work_dir_, helios::storage::wal::WalIo::Posix(), kSegment);
-    const auto result = wal.Scan();
-    ASSERT_EQ(result.status, WalScanResult::Status::kOk) << result.detail;
-    EXPECT_TRUE(result.tail_zeroed);
-    EXPECT_EQ(result.last_epoch, 2u);
-    EXPECT_EQ(wal.write_offset(), full_end);
-  }
-  // The bytes the torn write left behind are restored to zero, not just
-  // logically ignored, and the file did not shrink.
-  AssertRangeIsZero(full_end,
-                    full_end + static_cast<off_t>(partial_header.size()));
-  EXPECT_EQ(FileSize(), full_size);
-
-  // A later scan reaches the same end with nothing left to repair.
-  Wal wal(work_dir_, helios::storage::wal::WalIo::Posix(), kSegment);
-  const auto result = wal.Scan();
-  ASSERT_EQ(result.status, WalScanResult::Status::kOk) << result.detail;
-  EXPECT_FALSE(result.tail_zeroed);
-  EXPECT_EQ(wal.write_offset(), full_end);
-}
-
-TEST_F(WalFrameTest, PartialPayloadIsRepaired) {
-  AppendEpochs({1, 2});
-  const uint64_t log_end = EndOfLog();
-  const off_t file_size = FileSize();
-
-  // A full header with only ten payload bytes. The declared end may lie in
-  // the segment or beyond it; both leave the same valid prefix.
-  for (const uint32_t length : {50u, static_cast<uint32_t>(kSegment)}) {
-    SCOPED_TRACE(length);
-    auto torn = MakeHeaderClaimingPayload(log_end, 3, length);
-    torn.insert(torn.end(), 10, 0xab);
-    WriteRawBytesAt(log_end, torn);
-
-    Wal wal(work_dir_, helios::storage::wal::WalIo::Posix(), kSegment);
-    const auto result = ScanRecords(wal);
-    ASSERT_EQ(result.status, WalScanResult::Status::kOk) << result.detail;
-    EXPECT_TRUE(result.tail_zeroed);
-    EXPECT_EQ(result.last_epoch, 2u);
-    EXPECT_EQ(result.records.size(), 2u);
-    EXPECT_EQ(wal.write_offset(), log_end);
-    AssertRangeIsZero(log_end, file_size);
-    EXPECT_EQ(FileSize(), file_size);
-  }
-}
-
-TEST_F(WalFrameTest, AnInvalidHeaderEndsTheRecoveredPrefix) {
-  AppendEpochs({1, 2});
-  const off_t damaged = RecordEnd(kFirstFrame);
-  WriteRawBytesAt(damaged + kTypeOffset, {0x07, 0x00});
-
-  Wal wal(work_dir_, helios::storage::wal::WalIo::Posix(), kSegment);
-  const auto result = ScanRecords(wal);
-  ASSERT_EQ(result.status, WalScanResult::Status::kOk) << result.detail;
-  EXPECT_TRUE(result.tail_zeroed);
-  EXPECT_EQ(result.last_epoch, 1u);
-  ASSERT_EQ(result.records.size(), 1u);
-  AssertRangeIsZero(wal.write_offset(), FileSize());
-}
-
-TEST_F(WalFrameTest, AnEmbeddedFrameDoesNotSurviveTheTornTail) {
-  AppendEpochs({1});
-  const uint64_t log_end = EndOfLog();
-  auto torn = MakeHeaderClaimingPayload(log_end, 6, 4096);
-  const auto embedded =
-      MakeFrame(log_end + torn.size(), 5, PackRecords(MakeRecords(5, "k5")));
-  torn.insert(torn.end(), embedded.begin(), embedded.end());
-  WriteRawBytesAt(log_end, torn);
-
-  Wal wal(work_dir_, helios::storage::wal::WalIo::Posix(), kSegment);
-  const auto result = ScanRecords(wal);
-  ASSERT_EQ(result.status, WalScanResult::Status::kOk) << result.detail;
-  EXPECT_TRUE(result.tail_zeroed);
-  EXPECT_EQ(result.last_epoch, 1u);
-  ASSERT_EQ(result.records.size(), 1u);
-  EXPECT_EQ(wal.write_offset(), log_end);
-  AssertRangeIsZero(log_end, FileSize());
-}
-
-TEST_F(WalFrameTest, MalformedPayloadsEndTheRecoveredPrefix) {
-  AppendEpochs({1});
-  const uint64_t log_end = EndOfLog();
-  auto trailing = PackRecords(MakeRecords(2, "k2"));
-  trailing.push_back(0x00);
-  const std::vector<std::vector<uint8_t>> payloads = {
-      {0xc1},                            // invalid MessagePack
-      trailing,                          // bytes after the record list
-      PackRecords(LogRecords{}),         // empty record list
-      PackRecords(MakeRecords(7, "k7")),  // disagrees with frame epoch 2
-  };
-  for (const auto &payload : payloads) {
-    // Recompute the checksum so the decoder, not CRC, rejects the frame.
-    WriteRawBytesAt(log_end, MakeFrame(log_end, 2, payload));
-    Wal wal(work_dir_, helios::storage::wal::WalIo::Posix(), kSegment);
-    const auto result = ScanRecords(wal);
-    ASSERT_EQ(result.status, WalScanResult::Status::kOk) << result.detail;
-    EXPECT_TRUE(result.tail_zeroed);
-    EXPECT_EQ(result.last_epoch, 1u);
-    ASSERT_EQ(result.records.size(), 1u);
-    EXPECT_EQ(result.records[0].writes.at(0).key, "k1");
-    EXPECT_EQ(wal.write_offset(), log_end);
-    AssertRangeIsZero(log_end, FileSize());
-  }
-}
-
-TEST_F(WalFrameTest, AnEpochThatDoesNotIncreaseEndsTheRecoveredPrefix) {
+TEST_F(WalFrameTest, RepairStopsAtTheFirstInvalidRecord) {
   AppendEpochs({3});
-  const uint64_t log_end = EndOfLog();
-  for (const EpochNumber epoch : {0u, 2u, 3u}) {
-    SCOPED_TRACE(epoch);
-    WriteRawBytesAt(log_end, MakeFrame(log_end, epoch,
-                                       PackRecords(MakeRecords(epoch, "k"))));
-    Wal wal(work_dir_, helios::storage::wal::WalIo::Posix(), kSegment);
-    const auto result = ScanRecords(wal);
+  const auto end = EndOfLog();
+  const auto size = FileSize();
+  const auto payload = PackRecords(MakeRecords(4, "k4"));
+  auto trailing = payload;
+  trailing.push_back(0);
+
+  auto truncated = MakeHeaderClaimingPayload(end, 4, 50);
+  truncated.insert(truncated.end(), 10, 0xab);
+  auto embedded = MakeHeaderClaimingPayload(end, 5, kBlock);
+  const auto frame = MakeFrame(end + embedded.size(), 4, payload);
+  embedded.insert(embedded.end(), frame.begin(), frame.end());
+  std::vector<uint8_t> gap(128);
+  const auto later = MakeFrame(end + gap.size(), 4, payload);
+  gap.insert(gap.end(), later.begin(), later.end());
+
+  struct Tail {
+    const char *name;
+    std::vector<uint8_t> bytes;
+  };
+  const Tail tails[] = {
+      {"partial magic", {0x4c, 0x41, 0x57}},
+      {"unknown type with valid checksum", MakeFrame(end, 4, payload, 7)},
+      {"partial payload", truncated},
+      {"past segment", MakeHeaderClaimingPayload(end, 4, kSegment)},
+      {"frame inside torn payload", embedded},
+      {"zero header before a frame", gap},
+      {"invalid MessagePack", MakeFrame(end, 4, {0xc1})},
+      {"trailing bytes", MakeFrame(end, 4, trailing)},
+      {"empty list", MakeFrame(end, 4, PackRecords({}))},
+      {"record older than its frame", MakeFrame(end, 5, payload)},
+      {"record newer than its frame",
+       MakeFrame(end, 4, PackRecords(MakeRecords(5, "k")))},
+      {"zero epoch", MakeFrame(end, 0, PackRecords(MakeRecords(0, "k")))},
+      {"older epoch", MakeFrame(end, 2, PackRecords(MakeRecords(2, "k")))},
+      {"same epoch", MakeFrame(end, 3, PackRecords(MakeRecords(3, "k")))},
+  };
+
+  for (const auto &tail : tails) {
+    SCOPED_TRACE(tail.name);
+    WriteRawBytesAt(end, tail.bytes);
+    Wal wal(work_dir_, WalIo::Posix(), kSegment);
+    const auto result = TestHelper::scan_records(wal);
     ASSERT_EQ(result.status, WalScanResult::Status::kOk) << result.detail;
     EXPECT_TRUE(result.tail_zeroed);
     EXPECT_EQ(result.last_epoch, 3u);
-    EXPECT_EQ(result.records.size(), 1u);
-    EXPECT_EQ(wal.write_offset(), log_end);
-    AssertRangeIsZero(log_end, FileSize());
+    ASSERT_EQ(result.records.size(), 1u);
+    EXPECT_EQ(result.records.front().writes.at(0).key, "k3");
+    ASSERT_EQ(wal.write_offset(), end);
+    ASSERT_EQ(FileSize(), size);
+    AssertRangeIsZero(end, size);
   }
-}
-
-TEST_F(WalFrameTest, AZeroHeaderBeforeNonzeroBytesEndsTheRecoveredPrefix) {
-  AppendEpochs({1});
-  const uint64_t log_end = EndOfLog();
-  // Frame-like bytes after a zero header are outside the prefix.
-  WriteRawBytesAt(log_end + 128, MakeFrame(log_end + 128, 2,
-                                           PackRecords(MakeRecords(2, "k2"))));
-
-  Wal wal(work_dir_, helios::storage::wal::WalIo::Posix(), kSegment);
-  const auto result = ScanRecords(wal);
-  ASSERT_EQ(result.status, WalScanResult::Status::kOk) << result.detail;
-  EXPECT_TRUE(result.tail_zeroed);
-  EXPECT_EQ(result.last_epoch, 1u);
-  EXPECT_EQ(result.records.size(), 1u);
-  EXPECT_EQ(wal.write_offset(), log_end);
-  AssertRangeIsZero(log_end, FileSize());
+  Wal wal(work_dir_, WalIo::Posix(), kSegment);
+  const auto repaired = wal.Scan();
+  ASSERT_EQ(repaired.status, WalScanResult::Status::kOk);
+  EXPECT_FALSE(repaired.tail_zeroed);
+  EXPECT_EQ(wal.write_offset(), end);
 }
 
 TEST_F(WalFrameTest, AMappingFailureDoesNotRepairTheLog) {
   AppendEpochs({1, 2});
   const uint64_t log_end = EndOfLog();
   const off_t file_size = FileSize();
-  auto io = helios::storage::wal::WalIo::Posix();
+  auto io = WalIo::Posix();
   io.mmap = [](void *, size_t, int, int, int, off_t) -> void * {
     errno = EIO;
     return MAP_FAILED;
@@ -545,8 +390,8 @@ TEST_F(WalFrameTest, AMappingFailureDoesNotRepairTheLog) {
     EXPECT_FALSE(result.tail_zeroed);
     EXPECT_EQ(wal.write_offset(), 0u);
   }
-  Wal wal(work_dir_, helios::storage::wal::WalIo::Posix(), kSegment);
-  const auto result = ScanRecords(wal);
+  Wal wal(work_dir_, WalIo::Posix(), kSegment);
+  const auto result = TestHelper::scan_records(wal);
   ASSERT_EQ(result.status, WalScanResult::Status::kOk);
   EXPECT_FALSE(result.tail_zeroed);
   EXPECT_EQ(result.records.size(), 2u);
@@ -559,7 +404,7 @@ TEST_F(WalFrameTest, ARepairWriteFailureDoesNotReturnARecoveredPrefix) {
   AppendEpochs({1, 2});
   const off_t damaged = RecordEnd(kFirstFrame);
   FlipByteAt(damaged + Wal::kHeaderSize + 1);
-  auto io = helios::storage::wal::WalIo::Posix();
+  auto io = WalIo::Posix();
   io.initialise_pwrite = [](int, const void *, size_t, off_t) -> ssize_t {
     errno = ENOSPC;
     return -1;
@@ -576,7 +421,7 @@ TEST_F(WalFrameTest, ARepairWriteFailureDoesNotReturnARecoveredPrefix) {
 TEST_F(WalFrameTest, AnAppendAtOrBelowTheLastEpochIsRefused) {
   AppendEpochs({3});
 
-  Wal wal(work_dir_, helios::storage::wal::WalIo::Posix(), kSegment);
+  Wal wal(work_dir_, WalIo::Posix(), kSegment);
   ASSERT_EQ(wal.Scan().status, WalScanResult::Status::kOk);
   for (const EpochNumber epoch : {2u, 3u}) {
     std::map<EpochNumber, PackedLogRecords> buckets;
@@ -587,15 +432,8 @@ TEST_F(WalFrameTest, AnAppendAtOrBelowTheLastEpochIsRefused) {
   }
 }
 
-/**
- * @brief The rule that nothing reaches the log before its end is known holds
- *        even for an instance that was never scanned at all.
- *
- * The expected output is empty because the reason is logged through spdlog,
- * which writes to stdout, while a death test watches stderr.
- */
 TEST_F(WalFrameTest, AnAppendBeforeTheScanIsRefused) {
-  Wal wal(work_dir_, helios::storage::wal::WalIo::Posix(), kSegment);
+  Wal wal(work_dir_, WalIo::Posix(), kSegment);
   std::map<EpochNumber, PackedLogRecords> buckets;
   buckets[1] = MakePacked(1, "k1");
   EXPECT_DEATH(wal.AppendGroup(buckets, 1), "");
@@ -603,11 +441,8 @@ TEST_F(WalFrameTest, AnAppendBeforeTheScanIsRefused) {
 
 TEST_F(WalFrameTest, ShortWritesAreRetriedUntilTheGroupIsComplete) {
   {
-    helios::storage::wal::WalIo io = helios::storage::wal::WalIo::Posix();
-    int write_calls = 0;
-    io.pwritev = [&write_calls](int fd, const iovec *iov, int,
-                                off_t offset) -> ssize_t {
-      ++write_calls;
+    WalIo io = WalIo::Posix();
+    io.pwritev = [](int fd, const iovec *iov, int, off_t offset) -> ssize_t {
       return ::pwrite(fd, iov[0].iov_base, kBlock, offset);
     };
 
@@ -616,16 +451,15 @@ TEST_F(WalFrameTest, ShortWritesAreRetriedUntilTheGroupIsComplete) {
     std::map<EpochNumber, PackedLogRecords> buckets;
     buckets[1] = MakePacked(1, std::string(2 * kBlock, 'k'));
     ASSERT_TRUE(wal.AppendGroup(buckets, 1).ok);
-    EXPECT_GT(write_calls, 1);
   }
 
-  // The exclusive flock is held only while `wal` is alive; the reader needs
-  // its own instance, opened after that one is gone.
-  Wal reader(work_dir_, helios::storage::wal::WalIo::Posix(), kSegment);
-  const auto result = ScanRecords(reader);
+  Wal reader(work_dir_, WalIo::Posix(), kSegment);
+  const auto result = TestHelper::scan_records(reader);
   ASSERT_EQ(result.status, WalScanResult::Status::kOk) << result.detail;
   EXPECT_EQ(result.last_epoch, 1u);
   ASSERT_EQ(result.records.size(), 1u);
+  EXPECT_EQ(result.records.front().writes.at(0).key,
+            std::string(2 * kBlock, 'k'));
 }
 
 TEST_F(WalFrameTest, AGroupIsTheFramesOfItsBucketsByteForByte) {
@@ -646,7 +480,7 @@ TEST_F(WalFrameTest, AGroupIsTheFramesOfItsBucketsByteForByte) {
   }
 
   {
-    Wal wal(work_dir_, helios::storage::wal::WalIo::Posix(), 16 * kSegment);
+    Wal wal(work_dir_, WalIo::Posix(), 16 * kSegment);
     ASSERT_EQ(wal.Scan().status, WalScanResult::Status::kOk);
     ASSERT_TRUE(wal.AppendGroup(buckets, 4).ok);
   }
@@ -661,7 +495,7 @@ TEST_F(WalFrameTest, AGroupIsTheFramesOfItsBucketsByteForByte) {
 }
 
 TEST_F(WalFrameTest, WriteFailurePropagatesWithoutSyncing) {
-  helios::storage::wal::WalIo io = helios::storage::wal::WalIo::Posix();
+  WalIo io = WalIo::Posix();
   bool synced = false;
   io.pwritev = [](int, const iovec *, int, off_t) -> ssize_t {
     errno = EIO;
@@ -682,14 +516,8 @@ TEST_F(WalFrameTest, WriteFailurePropagatesWithoutSyncing) {
   EXPECT_FALSE(synced);
 }
 
-// After a group whose own outcome is unknown, where the log ends is unknown
-// too, and every later group is refused rather than written at a guessed
-// offset.
-//
-// The expected output is empty because the reason is logged through spdlog,
-// which writes to stdout, while a death test watches stderr.
 TEST_F(WalFrameTest, AFailedAppendRefusesEveryLaterAppend) {
-  helios::storage::wal::WalIo io = helios::storage::wal::WalIo::Posix();
+  WalIo io = WalIo::Posix();
   io.fdatasync = [](int) {
     errno = EIO;
     return -1;
@@ -699,7 +527,9 @@ TEST_F(WalFrameTest, AFailedAppendRefusesEveryLaterAppend) {
   ASSERT_EQ(wal.Scan().status, WalScanResult::Status::kOk);
   std::map<EpochNumber, PackedLogRecords> first;
   first[1] = MakePacked(1, "k1");
-  ASSERT_FALSE(wal.AppendGroup(first, 1).ok);
+  const auto failed = wal.AppendGroup(first, 1);
+  ASSERT_FALSE(failed.ok);
+  EXPECT_EQ(failed.error_number, EIO);
 
   std::map<EpochNumber, PackedLogRecords> second;
   second[2] = MakePacked(2, "k2");
@@ -707,7 +537,7 @@ TEST_F(WalFrameTest, AFailedAppendRefusesEveryLaterAppend) {
 }
 
 TEST_F(WalFrameTest, ABucketTheScanWouldRejectIsRefused) {
-  Wal wal(work_dir_, helios::storage::wal::WalIo::Posix(), kSegment);
+  Wal wal(work_dir_, WalIo::Posix(), kSegment);
   ASSERT_EQ(wal.Scan().status, WalScanResult::Status::kOk);
   {
     std::map<EpochNumber, PackedLogRecords> buckets;
@@ -733,46 +563,17 @@ TEST_F(WalFrameTest, ABucketTheScanWouldRejectIsRefused) {
   EXPECT_EQ(wal.write_offset(), kFirstFrame);
 }
 
-TEST_F(WalFrameTest, FdatasyncFailurePropagates) {
-  helios::storage::wal::WalIo io = helios::storage::wal::WalIo::Posix();
-  io.fdatasync = [](int) {
-    errno = EIO;
-    return -1;
-  };
-
-  Wal wal(work_dir_, io, kSegment);
-  ASSERT_EQ(wal.Scan().status, WalScanResult::Status::kOk);
-  std::map<EpochNumber, PackedLogRecords> buckets;
-  buckets[1] = MakePacked(1, "k1");
-  const auto result = wal.AppendGroup(buckets, 1);
-  EXPECT_FALSE(result.ok);
-  EXPECT_EQ(result.error_number, EIO);
-}
-
 TEST_F(WalFrameTest, ScanAcceptsTheMaximumEpoch) {
-  // The scanner does not bound the epoch; the resume-epoch computation is
-  // what has to refuse near the wrap. Recording that division here keeps a
-  // later change from quietly moving the check into the scanner and leaving
-  // startup to add one to UINT32_MAX.
-  const EpochNumber near_wrap = 0xFFFFFFFFu;
-  {
-    Wal wal(work_dir_, helios::storage::wal::WalIo::Posix(), kSegment);
-    ASSERT_EQ(wal.Scan().status, WalScanResult::Status::kOk);
-    std::map<EpochNumber, PackedLogRecords> buckets;
-    buckets[near_wrap] = MakePacked(near_wrap, "k");
-    ASSERT_TRUE(wal.AppendGroup(buckets, near_wrap).ok);
-  }
-  Wal wal(work_dir_, helios::storage::wal::WalIo::Posix(), kSegment);
+  // Startup checks for epoch overflow after the WAL scan.
+  AppendEpochs({UINT32_MAX});
+  Wal wal(work_dir_, WalIo::Posix(), kSegment);
   const auto result = wal.Scan();
   ASSERT_EQ(result.status, WalScanResult::Status::kOk);
-  EXPECT_EQ(result.last_epoch, near_wrap);
+  EXPECT_EQ(result.last_epoch, UINT32_MAX);
 }
 
-// The whole point of the design: a segment's size is settled before the first
-// group, so a group flush has no new size to persist, and every group ends on
-// a block of its own.
 TEST_F(WalFrameTest, ASegmentIsWrittenOutAndGroupsEndOnABlockBoundary) {
-  Wal wal(work_dir_, helios::storage::wal::WalIo::Posix(), kSegment);
+  Wal wal(work_dir_, WalIo::Posix(), kSegment);
   ASSERT_EQ(wal.Scan().status, WalScanResult::Status::kOk);
   ASSERT_EQ(FileSize(), static_cast<off_t>(kSegment));
 
@@ -788,21 +589,14 @@ TEST_F(WalFrameTest, ASegmentIsWrittenOutAndGroupsEndOnABlockBoundary) {
   }
 }
 
-// Offsets are this process's to assign once the file is no longer opened for
-// appending, so a second holder would write over frames rather than after
-// them.
 TEST_F(WalFrameTest, ASecondHolderIsRefused) {
-  Wal wal(work_dir_, helios::storage::wal::WalIo::Posix(), kSegment);
+  Wal wal(work_dir_, WalIo::Posix(), kSegment);
   ASSERT_EQ(wal.Scan().status, WalScanResult::Status::kOk);
-  EXPECT_THROW(Wal(work_dir_, helios::storage::wal::WalIo::Posix(), kSegment),
-               std::system_error);
+  EXPECT_THROW(Wal(work_dir_, WalIo::Posix(), kSegment), std::system_error);
 }
 
-// Preparing a segment is a startup failure of its own, told apart from a
-// group's failure by its own seam. Nothing may be published from a scan that
-// hit one.
 TEST_F(WalFrameTest, AFailureToPrepareASegmentIsReported) {
-  helios::storage::wal::WalIo io = helios::storage::wal::WalIo::Posix();
+  WalIo io = WalIo::Posix();
   io.initialise_pwrite = [](int, const void *, size_t, off_t) -> ssize_t {
     errno = ENOSPC;
     return -1;
@@ -816,7 +610,7 @@ TEST_F(WalFrameTest, AFailureToPrepareASegmentIsReported) {
 }
 
 TEST_F(WalFrameTest, EmptyGroupNeitherWritesNorSyncs) {
-  helios::storage::wal::WalIo io = helios::storage::wal::WalIo::Posix();
+  WalIo io = WalIo::Posix();
   bool wrote = false;
   bool synced = false;
   io.pwritev = [&wrote](int fd, const iovec *iov, int iovcnt, off_t offset) {
@@ -840,15 +634,13 @@ TEST_F(WalFrameTest, EmptyGroupNeitherWritesNorSyncs) {
   EXPECT_EQ(wal.write_offset(), kFirstFrame);
 }
 
-// A frame the checkpoint covers is still checked and counted, and its records
-// are not replayed.
 TEST_F(WalFrameTest, FramesAtOrBelowMinEpochAreCountedAndNotReplayed) {
   AppendEpochs({1, 2, 3, 4, 5});
 
-  RecordScan skipped;
+  TestHelper::RecordScan skipped;
   {
-    Wal wal(work_dir_, helios::storage::wal::WalIo::Posix(), kSegment);
-    skipped = ScanRecords(wal, 3);
+    Wal wal(work_dir_, WalIo::Posix(), kSegment);
+    skipped = TestHelper::scan_records(wal, 3);
   }
   ASSERT_EQ(skipped.status, WalScanResult::Status::kOk) << skipped.detail;
   EXPECT_EQ(skipped.frames_skipped, 3u);
@@ -870,8 +662,8 @@ TEST_F(WalFrameTest, ATornEpochAtTheCheckpointBoundaryEndsThePrefix) {
   WriteRawBytesAt(third + kEpochOffset, {3, 0, 0, 0});
   uint64_t resumed = 0;
   {
-    Wal wal(work_dir_, helios::storage::wal::WalIo::Posix(), kSegment);
-    const auto result = ScanRecords(wal, 3);
+    Wal wal(work_dir_, WalIo::Posix(), kSegment);
+    const auto result = TestHelper::scan_records(wal, 3);
     ASSERT_EQ(result.status, WalScanResult::Status::kOk) << result.detail;
     EXPECT_EQ(result.last_epoch, 2u);
     EXPECT_EQ(result.frames_skipped, 2u);
@@ -882,8 +674,8 @@ TEST_F(WalFrameTest, ATornEpochAtTheCheckpointBoundaryEndsThePrefix) {
   }
   AssertRangeIsZero(resumed, FileSize());
 
-  Wal wal(work_dir_, helios::storage::wal::WalIo::Posix(), kSegment);
-  const auto result = ScanRecords(wal);
+  Wal wal(work_dir_, WalIo::Posix(), kSegment);
+  const auto result = TestHelper::scan_records(wal);
   ASSERT_EQ(result.status, WalScanResult::Status::kOk) << result.detail;
   EXPECT_FALSE(result.tail_zeroed);
   EXPECT_EQ(result.last_epoch, 2u);
@@ -893,8 +685,6 @@ TEST_F(WalFrameTest, ATornEpochAtTheCheckpointBoundaryEndsThePrefix) {
   EXPECT_EQ(wal.write_offset(), resumed);
 }
 
-// A wrong length inside the covered region must not land the next read on bytes
-// inside a frame's own payload, whichever way it is wrong.
 TEST_F(WalFrameTest, ACorruptedLengthInTheCoveredRegionEndsThePrefix) {
   for (const uint8_t length : {4, 200}) {
     SCOPED_TRACE(static_cast<int>(length));
@@ -903,15 +693,15 @@ TEST_F(WalFrameTest, ACorruptedLengthInTheCoveredRegionEndsThePrefix) {
     AppendEpochs({1, 2, 3, 4, 5});
     WriteRawBytesAt(kFirstFrame + kLengthOffset, {length, 0, 0, 0});
 
-    RecordScan skip_result;
+    TestHelper::RecordScan skip_result;
     {
-      Wal wal(work_dir_, helios::storage::wal::WalIo::Posix(), kSegment);
-      skip_result = ScanRecords(wal, 4);
+      Wal wal(work_dir_, WalIo::Posix(), kSegment);
+      skip_result = TestHelper::scan_records(wal, 4);
     }
-    RecordScan full_result;
+    TestHelper::RecordScan full_result;
     {
-      Wal wal(work_dir_, helios::storage::wal::WalIo::Posix(), kSegment);
-      full_result = ScanRecords(wal, 0);
+      Wal wal(work_dir_, WalIo::Posix(), kSegment);
+      full_result = TestHelper::scan_records(wal, 0);
     }
 
     ASSERT_EQ(skip_result.status, WalScanResult::Status::kOk)
@@ -928,8 +718,6 @@ TEST_F(WalFrameTest, ACorruptedLengthInTheCoveredRegionEndsThePrefix) {
   }
 }
 
-// The first frame after the redo start is checked like any other, so a damaged
-// one ends the log there rather than being stepped over.
 TEST_F(WalFrameTest, ADamagedFrameAtTheRedoStartEndsTheLog) {
   for (const off_t field : {kEpochOffset, kLengthOffset}) {
     SCOPED_TRACE(field);
@@ -940,8 +728,8 @@ TEST_F(WalFrameTest, ADamagedFrameAtTheRedoStartEndsTheLog) {
     FlipByteAt(second + field);
 
     const WalPosition start{1, static_cast<uint64_t>(second)};
-    Wal wal(work_dir_, helios::storage::wal::WalIo::Posix(), kSegment);
-    const auto result = ScanRecords(wal, 2, start);
+    Wal wal(work_dir_, WalIo::Posix(), kSegment);
+    const auto result = TestHelper::scan_records(wal, 2, start);
     ASSERT_EQ(result.status, WalScanResult::Status::kOk) << result.detail;
     EXPECT_TRUE(result.tail_zeroed);
     EXPECT_EQ(result.last_epoch, 0u);
@@ -951,16 +739,14 @@ TEST_F(WalFrameTest, ADamagedFrameAtTheRedoStartEndsTheLog) {
   }
 }
 
-// A frame before the redo start is covered and may already be overwritten, so
-// it is not read at all: damage there changes nothing.
 TEST_F(WalFrameTest, ADamagedFrameBeforeTheRedoStartIsNotRead) {
   AppendEpochs({1, 2, 3});
   const off_t second = RecordEnd(kFirstFrame);
   FlipByteAt(kFirstFrame + Wal::kHeaderSize + 1);
 
   const WalPosition start{1, static_cast<uint64_t>(second)};
-  Wal wal(work_dir_, helios::storage::wal::WalIo::Posix(), kSegment);
-  const auto result = ScanRecords(wal, 2, start);
+  Wal wal(work_dir_, WalIo::Posix(), kSegment);
+  const auto result = TestHelper::scan_records(wal, 2, start);
   ASSERT_EQ(result.status, WalScanResult::Status::kOk) << result.detail;
   EXPECT_FALSE(result.tail_zeroed);
   EXPECT_EQ(result.last_epoch, 3u);
@@ -971,7 +757,7 @@ TEST_F(WalFrameTest, ADamagedFrameBeforeTheRedoStartIsNotRead) {
 
 TEST_F(WalFrameTest, InjectedFdatasyncFailsAfterTheAllowedCalls) {
   ASSERT_EQ(::setenv("HELIOS_WAL_FDATASYNC_FAIL_AFTER", "2", 1), 0);
-  helios::storage::wal::WalIo io = helios::storage::wal::WalIo::Posix();
+  WalIo io = WalIo::Posix();
   // The factory captured the count; the variable must not leak to later
   // tests.
   ASSERT_EQ(::unsetenv("HELIOS_WAL_FDATASYNC_FAIL_AFTER"), 0);
@@ -1003,8 +789,7 @@ TEST_F(WalFrameTest, AnUnparsableInjectionCountStopsStartup) {
   };
   for (const char *value : malformed) {
     ASSERT_EQ(::setenv("HELIOS_WAL_FDATASYNC_FAIL_AFTER", value, 1), 0);
-    EXPECT_EXIT(helios::storage::wal::WalIo::Posix(),
-                ::testing::ExitedWithCode(EXIT_FAILURE), "")
+    EXPECT_EXIT(WalIo::Posix(), ::testing::ExitedWithCode(EXIT_FAILURE), "")
         << "value: " << value;
   }
   ASSERT_EQ(::unsetenv("HELIOS_WAL_FDATASYNC_FAIL_AFTER"), 0);

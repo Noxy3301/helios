@@ -40,6 +40,11 @@ class Pipe {
   int fds_[2] = {-1, -1};
 };
 
+inline std::string arrive_and_wait(const Pipe &arrived, const Pipe &release) {
+  return "arrive_and_wait:" + std::to_string(arrived.write_fd()) + ":" +
+         std::to_string(release.read_fd());
+}
+
 // Writes the release byte on scope exit. Declared after the future so it runs
 // first and the blocked point can always finish; the extra byte on the
 // success path is never read and harmless.

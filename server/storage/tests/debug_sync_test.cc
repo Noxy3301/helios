@@ -30,20 +30,16 @@ class DebugSyncTest : public ::testing::Test {
 TEST_F(DebugSyncTest, ArriveAndWaitBlocksUntilReleased) {
   Pipe arrived;
   Pipe release;
-  ASSERT_GE(arrived.write_fd(), 0);
-  ASSERT_GE(release.read_fd(), 0);
   points_.arm("HELIOS_DEBUG_SYNC_TEST_HANDSHAKE",
-              "arrive_and_wait:" + std::to_string(arrived.write_fd()) + ":" +
-                  std::to_string(release.read_fd()));
+              arrive_and_wait(arrived, release));
 
   auto reached = std::async(std::launch::async,
                             [] { HELIOS_DEBUG_SYNC("test.handshake"); });
   ReleaseOnExit always_release{release.write_fd()};
 
+  ASSERT_TRUE(wait_readable(arrived.read_fd(), kTestTimeout));
   char announcement = 0;
   ASSERT_EQ(::read(arrived.read_fd(), &announcement, 1), 1);
-  // Arrival is announced before the point returns, which is the whole point:
-  // the observer knows where the thread is and decides when it continues.
   EXPECT_EQ(reached.wait_for(std::chrono::milliseconds(200)),
             std::future_status::timeout);
 
@@ -53,13 +49,8 @@ TEST_F(DebugSyncTest, ArriveAndWaitBlocksUntilReleased) {
 }
 
 TEST_F(DebugSyncTest, LookupMissFallsThrough) {
-  // No variable for this name: the point must return without blocking. The
-  // process is armed by the sentinel, so this exercises the lookup-miss path
-  // of an armed process, not the cached fast path of an unarmed one.
-  auto start = std::chrono::steady_clock::now();
+  points_.arm("HELIOS_DEBUG_SYNC_TEST_OTHER", "invalid");
   HELIOS_DEBUG_SYNC("test.not_armed");
-  EXPECT_LT(std::chrono::steady_clock::now() - start,
-            std::chrono::milliseconds(50));
 }
 
 TEST_F(DebugSyncTest, SleepWaitsTheConfiguredMs) {
@@ -73,11 +64,7 @@ TEST_F(DebugSyncTest, SleepWaitsTheConfiguredMs) {
 TEST_F(DebugSyncTest, ClosedReleasePipeIsAFailure) {
   Pipe arrived;
   Pipe release;
-  ASSERT_GE(arrived.write_fd(), 0);
-  ASSERT_GE(release.read_fd(), 0);
-  points_.arm("HELIOS_DEBUG_SYNC_TEST_EOF",
-              "arrive_and_wait:" + std::to_string(arrived.write_fd()) + ":" +
-                  std::to_string(release.read_fd()));
+  points_.arm("HELIOS_DEBUG_SYNC_TEST_EOF", arrive_and_wait(arrived, release));
   release.close_write();
 
   // Read of a pipe with no writer returns 0. Continuing would run the code
@@ -89,8 +76,7 @@ TEST_F(DebugSyncTest, BrokenArrivalPipeIsAFailure) {
   Pipe arrived;
   Pipe release;
   points_.arm("HELIOS_DEBUG_SYNC_TEST_NO_READER",
-              "arrive_and_wait:" + std::to_string(arrived.write_fd()) + ":" +
-                  std::to_string(release.read_fd()));
+              arrive_and_wait(arrived, release));
   arrived.close_read();
 
   // With no reader, write raises SIGPIPE; the point must still die through

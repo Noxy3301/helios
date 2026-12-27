@@ -28,6 +28,7 @@
 #include "util/epoch_framework.h"
 #include "wal/logger.h"
 #include "wal/wal.h"
+#include "wal_helper.h"
 
 namespace {
 
@@ -43,20 +44,6 @@ Tidword Version(EpochNumber epoch, uint32_t tid) {
 }
 
 using pax::PaxGroup;
-
-// A scan's result and the records it replayed.
-struct RecordScan : wal::WalScanResult {
-  wal::LogRecords records;
-};
-
-RecordScan ScanRecords(wal::Wal &log) {
-  RecordScan scan;
-  wal::WalScanResult &result = scan;
-  result = log.Scan(0, [&scan](const wal::LogRecords &batch) {
-    scan.records.insert(scan.records.end(), batch.begin(), batch.end());
-  });
-  return scan;
-}
 
 // Reads one slot's bit out of the imaged-slot words GroupImages fills.
 bool SlotBit(const uint64_t *imaged, uint32_t slot) {
@@ -178,11 +165,6 @@ class CommitTidTest : public ::testing::Test {
 
 constexpr auto kArrivalTimeout = std::chrono::seconds(5);
 
-std::string arrive_and_wait(const Pipe &arrived, const Pipe &release) {
-  return "arrive_and_wait:" + std::to_string(arrived.write_fd()) + ":" +
-         std::to_string(release.read_fd());
-}
-
 // Waits until the committer stops at the armed point.
 bool wait_arrival(const Pipe &arrived) {
   char announcement = 0;
@@ -223,7 +205,7 @@ TEST_F(CommitTidTest, CommitReadsTheEpochAfterTheWriteSetIsFed) {
   logger_.reset();
   wal::Wal log(config_.work_dir, wal::WalIo::Posix(),
                config_.wal_segment_bytes);
-  const auto scan = ScanRecords(log);
+  const auto scan = TestHelper::scan_records(log);
   ASSERT_EQ(wal::WalScanResult::Status::kOk, scan.status);
   ASSERT_EQ(1u, scan.records.size());
   ASSERT_EQ(1u, scan.records.front().writes.size());
@@ -361,7 +343,7 @@ TEST_F(CommitTidTest, RepeatedRowWritesLogOnlyTheFinalValue) {
   logger_.reset();
   wal::Wal log(config_.work_dir, wal::WalIo::Posix(),
                config_.wal_segment_bytes);
-  const auto scan = ScanRecords(log);
+  const auto scan = TestHelper::scan_records(log);
   ASSERT_EQ(wal::WalScanResult::Status::kOk, scan.status);
   ASSERT_EQ(1u, scan.records.size());
   ASSERT_EQ(2u, scan.records.front().writes.size());
@@ -713,7 +695,7 @@ TEST_F(CommitTidTest, OneTidCoversReadsRowsIndexesAndTheWorker) {
   logger_.reset();
   wal::Wal log(config_.work_dir, wal::WalIo::Posix(),
                config_.wal_segment_bytes);
-  const auto scan = ScanRecords(log);
+  const auto scan = TestHelper::scan_records(log);
   ASSERT_EQ(wal::WalScanResult::Status::kOk, scan.status);
   ASSERT_EQ(2u, scan.records.size());
   ASSERT_EQ(3u, scan.records[0].writes.size());
@@ -862,7 +844,7 @@ TEST_F(CommitTidTest, ReadOnlyCommitAdvancesWorkerOrdering) {
   logger_.reset();
   wal::Wal log(config_.work_dir, wal::WalIo::Posix(),
                config_.wal_segment_bytes);
-  const auto scan = ScanRecords(log);
+  const auto scan = TestHelper::scan_records(log);
   ASSERT_EQ(wal::WalScanResult::Status::kOk, scan.status);
   ASSERT_EQ(1u, scan.records.size());
   EXPECT_EQ(1u, scan.records.front().writes.size());

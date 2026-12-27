@@ -5,7 +5,6 @@
  */
 
 #include <gtest/gtest.h>
-#include <unistd.h>
 
 #include <filesystem>
 #include <map>
@@ -22,6 +21,7 @@
 
 namespace {
 
+using helios::storage::CommitDurability;
 using helios::storage::Database;
 using helios::storage::RowOp;
 
@@ -58,112 +58,64 @@ int pick(std::mt19937 &rng, int n) {
 class ParallelRecoveryTest
     : public ::testing::TestWithParam<std::tuple<unsigned, bool>> {
  protected:
-  void SetUp() override {
-    std::string pattern =
-        (std::filesystem::temp_directory_path() / "helios_parallel_XXXXXX")
-            .string();
-    std::vector<char> buffer(pattern.begin(), pattern.end());
-    buffer.push_back('\0');
-    ASSERT_NE(::mkdtemp(buffer.data()), nullptr);
-    root_ = buffer.data();
-  }
+  std::mt19937 rng_;
+  std::set<int> live_;
+  std::map<int, int> unique_;
 
-  void TearDown() override {
-    std::error_code ec;
-    std::filesystem::remove_all(root_, ec);
-  }
-
-  helios::storage::Config MakeConfig() const {
-    helios::storage::Config config;
-    config.epoch_duration_ms = 5;
-    config.work_dir = root_;
-    config.wal_segment_bytes = 64 * 1024;
-    return config;
-  }
-
-  std::string root_;
-};
-
-TEST_P(ParallelRecoveryTest, RecoveryRebuildsTheCommittedState) {
-  const auto [seed, checkpoint] = GetParam();
-  std::mt19937 rng(seed);
-
-  State captured;
-  uint64_t live_rows = 0;
-  {
-    auto db = std::make_unique<Database>(MakeConfig());
-    ASSERT_TRUE(TestHelper::CreateTable(*db, kTable, 256));
-    ASSERT_TRUE(db->CreateSecondaryIndex(
-        kTable, "u", helios::storage::IndexConstraint::kUnique));
-    ASSERT_TRUE(db->CreateSecondaryIndex(
-        kTable, "n", helios::storage::IndexConstraint::kNone));
-
-    std::set<int> live;
-    std::map<int, int> unique;
-    for (int c = 0; c < kCommits; ++c) {
-      if (checkpoint && c == kCommits / 2) {
-        ASSERT_TRUE(db->WriteCheckpoint());
-      }
+  void run(Database &db, int begin, int end) {
+    for (int c = begin; c < end; ++c) {
       std::vector<TestHelper::RowWrite> writes;
       std::vector<TestHelper::IndexOp> ops;
       std::set<int> written;
-      std::set<int> now_live = live;
-      for (int w = 1 + pick(rng, 3); w > 0; --w) {
-        const int k = pick(rng, kKeys);
+      for (int w = 1 + pick(rng_, 3); w > 0; --w) {
+        const int k = pick(rng_, kKeys);
         if (!written.insert(k).second) continue;
-        if (!live.count(k)) {
+        if (!live_.count(k)) {
           // Rows of varied width, so that a replaced row may move its slot.
           writes.push_back(
               {kTable, Key(k),
-               TestHelper::Row(std::string(1 + pick(rng, 200), 'a' + c % 26)),
+               TestHelper::Row(std::string(1 + pick(rng_, 200), 'a' + c % 26)),
                RowOp::kInsert});
-          now_live.insert(k);
-        } else if (pick(rng, 3) == 0) {
+          live_.insert(k);
+        } else if (pick(rng_, 3) == 0) {
           writes.push_back({kTable, Key(k), "", RowOp::kDelete});
-          now_live.erase(k);
+          live_.erase(k);
         } else {
           writes.push_back(
               {kTable, Key(k),
-               TestHelper::Row(std::string(1 + pick(rng, 200), 'A' + c % 26)),
+               TestHelper::Row(std::string(1 + pick(rng_, 200), 'A' + c % 26)),
                RowOp::kUpdate});
         }
       }
 
       // Non-unique deltas: either one, or a detach and insert pair (in either
       // order) of one entry; a detach may name an entry that is missing.
-      for (int d = pick(rng, 3); d > 0; --d) {
-        const std::string sk = "n" + std::to_string(pick(rng, 4));
-        const std::string pk = Key(pick(rng, kKeys));
-        const int kind = pick(rng, 4);
-        if (kind == 0) {
-          ops.push_back({kTable, "n", sk, pk, true});
-          ops.push_back({kTable, "n", sk, pk, false});
-        } else if (kind == 1) {
-          ops.push_back({kTable, "n", sk, pk, false});
-          ops.push_back({kTable, "n", sk, pk, true});
-        } else {
-          ops.push_back({kTable, "n", sk, pk, kind == 2});
-        }
+      for (int d = pick(rng_, 3); d > 0; --d) {
+        const std::string sk = "n" + std::to_string(pick(rng_, 4));
+        const std::string pk = Key(pick(rng_, kKeys));
+        const int kind = pick(rng_, 4);
+        const bool remove = kind % 2 == 0;
+        ops.push_back({kTable, "n", sk, pk, remove});
+        if (kind < 2) ops.push_back({kTable, "n", sk, pk, !remove});
       }
 
       // UNIQUE deltas the commit accepts: a detach of the held key, maybe
       // followed by an insert of another; a detach of a key not held; an
       // insert into a free entry or of the held key again.
-      std::map<int, int> now_unique = unique;
-      for (int d = pick(rng, 3); d > 0; --d) {
-        const int s = pick(rng, kUniqueKeys);
+      for (int d = pick(rng_, 3); d > 0; --d) {
+        const int s = pick(rng_, kUniqueKeys);
         const std::string sk = "u" + std::to_string(s);
-        const int pk = pick(rng, kKeys);
-        auto held = now_unique.find(s);
-        if (held == now_unique.end()) {
-          ops.push_back({kTable, "u", sk, Key(pk), pick(rng, 4) == 0});
-          if (!ops.back().remove) now_unique[s] = pk;
+        const int pk = pick(rng_, kKeys);
+        auto held = unique_.find(s);
+        if (held == unique_.end()) {
+          ops.push_back({kTable, "u", sk, Key(pk), pick(rng_, 4) == 0});
+          if (!ops.back().remove) unique_[s] = pk;
           continue;
         }
-        switch (pick(rng, 4)) {
+        switch (pick(rng_, 4)) {
           case 0:
             ops.push_back({kTable, "u", sk, Key(held->second), true});
-            now_unique.erase(held);
+            unique_.erase(held);
             break;
           case 1:
             ops.push_back({kTable, "u", sk, Key(held->second), true});
@@ -171,32 +123,65 @@ TEST_P(ParallelRecoveryTest, RecoveryRebuildsTheCommittedState) {
             held->second = pk;
             break;
           case 2:
-            if (pk != held->second)
+            if (pk != held->second) {
               ops.push_back({kTable, "u", sk, Key(pk), true});
+            }
             break;
           default:
             ops.push_back({kTable, "u", sk, Key(held->second), false});
         }
       }
 
+      // Bound the size of an epoch so it fits a 64 KiB segment.
+      auto durability = CommitDurability::kAsync;
+      if ((c + 1) % 32 == 0) durability = CommitDurability::kSync;
+      // The reaper can unlink a tombstone between lookup and locking.
       std::string reason;
-      if (TestHelper::CommitRows(*db, {}, writes, ops, {}, reason)) {
-        live = now_live;
-        unique = now_unique;
+      size_t detached = 0;
+      while (!TestHelper::CommitRows(db, {}, writes, ops, {}, reason,
+                                     durability)) {
+        ASSERT_EQ(reason, "write_target_detached") << c;
+        ASSERT_LE(++detached, writes.size() + ops.size());
       }
     }
-    captured = Capture(*db);
-    live_rows = live.size();
-    db.reset();
+  }
+};
+
+TEST_P(ParallelRecoveryTest, RecoveryRebuildsTheCommittedState) {
+  const auto [seed, checkpoint] = GetParam();
+  rng_.seed(seed);
+
+  TestHelper::TempDir dir;
+  auto config = dir.config();
+  config.epoch_duration_ms = 5;
+  config.wal_segment_bytes = 64 * 1024;
+  State captured;
+  uint64_t live_rows = 0;
+  {
+    Database db(config);
+    ASSERT_TRUE(TestHelper::CreateTable(db, kTable, 256));
+    ASSERT_TRUE(db.CreateSecondaryIndex(
+        kTable, "u", helios::storage::IndexConstraint::kUnique));
+    ASSERT_TRUE(db.CreateSecondaryIndex(
+        kTable, "n", helios::storage::IndexConstraint::kNone));
+
+    ASSERT_NO_FATAL_FAILURE(run(db, 0, kCommits / 2));
+    if (checkpoint) {
+      ASSERT_TRUE(db.WriteCheckpoint());
+    }
+    ASSERT_NO_FATAL_FAILURE(run(db, kCommits / 2, kCommits));
+    captured = Capture(db);
+    live_rows = live_.size();
   }
 
   size_t segments = 0;
-  for (const auto &entry : std::filesystem::directory_iterator(root_)) {
+  for (const auto &entry :
+       std::filesystem::directory_iterator(config.work_dir)) {
     if (entry.path().extension() == ".log") ++segments;
   }
   EXPECT_GT(segments, 8u);
 
-  Database db(MakeConfig());
+  Database db(config);
   EXPECT_EQ(captured, Capture(db));
   const auto &counts = db.recovered_row_counts();
   const auto it = counts.find(kTable);

@@ -7,13 +7,11 @@
 #ifndef HELIOS_STORAGE_TESTS_DB_HELPER_H
 #define HELIOS_STORAGE_TESTS_DB_HELPER_H
 
-#include <cstring>
 #include <memory>
 #include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
-#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -160,23 +158,6 @@ class UsersTest : public ::testing::Test {
   }
 };
 
-// The host bytes of a scalar, as a test row payload.
-template <typename T>
-std::string Pack(const T &value) {
-  static_assert(std::is_trivially_copyable<T>::value,
-                "Helios stores trivially copyable types");
-  std::string buf(sizeof(T), '\0');
-  std::memcpy(buf.data(), &value, sizeof(T));
-  return buf;
-}
-
-template <typename T>
-T Unpack(const std::string &value) {
-  T buf{};
-  std::memcpy(&buf, value.data(), sizeof(T));
-  return buf;
-}
-
 inline bool CommitRows(helios::storage::Database &db,
                        const std::vector<PointRead> &reads,
                        const std::vector<RowWrite> &writes,
@@ -227,12 +208,6 @@ inline bool Write(helios::storage::Database &db, const std::string &table,
   return CommitWrites(db, {{table, key, value}});
 }
 
-template <typename T>
-bool Write(helios::storage::Database &db, const std::string &table,
-           const std::string &key, const T &value) {
-  return Write(db, table, key, Pack<T>(value));
-}
-
 inline bool Delete(helios::storage::Database &db, const std::string &table,
                    const std::string &key) {
   return CommitWrites(db, {{table, key, "", helios::storage::RowOp::kDelete}});
@@ -253,14 +228,6 @@ inline std::optional<std::string> Read(helios::storage::Database &db,
   auto row = ReadRow(db, table, key);
   if (!row) return std::nullopt;
   return RowPayload(*row);
-}
-
-template <typename T>
-std::optional<T> Read(helios::storage::Database &db, const std::string &table,
-                      const std::string &key) {
-  auto value = Read(db, table, key);
-  if (!value.has_value() || value->size() < sizeof(T)) return std::nullopt;
-  return Unpack<T>(*value);
 }
 
 // Rows a primary-index range scan returned, in scan order.
