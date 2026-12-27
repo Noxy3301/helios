@@ -36,3 +36,13 @@ while ($i)
   }
   dec $i;
 }
+
+# MAX passes every row its own transaction deleted, more than one fetch of them.
+BEGIN;
+DELETE FROM t WHERE id > 1000;
+SELECT MAX(id), MAX(s) FROM t;
+INSERT INTO t VALUES (1500, 500);
+SELECT MAX(id), MAX(s) FROM t;
+DELETE FROM t;
+SELECT MAX(id), MAX(s) FROM t;
+ROLLBACK;

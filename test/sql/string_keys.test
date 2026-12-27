@@ -1,0 +1,49 @@
+# String keys are equal and sort as the column's collation says.
+CREATE TABLE t (id INT PRIMARY KEY, ci VARCHAR(20) NOT NULL, pad VARCHAR(20) COLLATE utf8mb4_general_ci NOT NULL, bin VARCHAR(20) COLLATE utf8mb4_0900_bin NOT NULL, KEY ci (ci), KEY pad (pad), KEY bin (bin), KEY pre (ci(3)));
+INSERT INTO t VALUES (1, 'abc', 'abc', 'abc'), (2, 'ABC', 'ABC', 'ABC'), (3, 'abc ', 'abc ', 'abc '), (4, 'ab', 'ab', 'ab'), (5, 'abd', 'abd', 'abd'), (6, 'Abcd', 'Abcd', 'Abcd');
+
+let $i = 2;
+while ($i)
+{
+  let $path = `SELECT ELT($i, 'plan', 'row')`;
+  eval SET GLOBAL helios_read_path = '$path';
+  # Case counts only in bin, and a trailing space does not count in pad.
+  SELECT id FROM t FORCE INDEX (ci) WHERE ci = 'aBC' ORDER BY id;
+  SELECT id FROM t FORCE INDEX (pad) WHERE pad = 'aBC' ORDER BY id;
+  SELECT id FROM t FORCE INDEX (bin) WHERE bin = 'abc' ORDER BY id;
+  SELECT id FROM t FORCE INDEX (ci) WHERE ci > 'ABC' ORDER BY ci;
+  SELECT id FROM t FORCE INDEX (bin) WHERE bin >= '' ORDER BY bin DESC;
+  SELECT id FROM t FORCE INDEX (ci) WHERE ci LIKE 'ab%' ORDER BY id;
+  SELECT id FROM t FORCE INDEX (bin) WHERE bin LIKE 'ab%' ORDER BY id;
+  SELECT id FROM t FORCE INDEX (pre) WHERE ci LIKE 'abc%' ORDER BY id;
+  # A key over the first three characters finds every row that shares them.
+  SELECT id FROM t FORCE INDEX (pre) WHERE ci = 'abcD';
+  SELECT id FROM t FORCE INDEX (pre) WHERE ci > 'abc' ORDER BY id;
+  dec $i;
+}
+
+# A key equal under the collation is taken, and the row keeps its new spelling.
+CREATE TABLE p (v CHAR(10) PRIMARY KEY, u VARCHAR(10) NOT NULL, UNIQUE KEY u (u(3)));
+INSERT INTO p VALUES ('abc', 'xyz1');
+--error ER_DUP_ENTRY
+INSERT INTO p VALUES ('ABC ', 'other');
+--error ER_DUP_ENTRY
+INSERT INTO p VALUES ('other', 'XYZ2');
+UPDATE p SET v = 'ABC' WHERE v = 'aBc';
+SELECT v, u FROM p WHERE v = 'abc';
+
+# Binary keys that hold the bytes which end a packed key.
+CREATE TABLE b (v VARBINARY(5), n INT, PRIMARY KEY (v, n));
+INSERT INTO b VALUES (X'6101', 1), (X'61', 9), (X'6100', 1), (X'', 1), (X'610062', 1), (X'00', 1);
+SELECT HEX(v), n FROM b FORCE INDEX (PRIMARY) WHERE v >= '' ORDER BY v;
+SELECT HEX(v), n FROM b WHERE v = X'61';
+
+# U+FDFA weighs 16 bytes, so 20 of them pass the longest key of 255 bytes.
+--error ER_NOT_SUPPORTED_YET
+INSERT INTO t VALUES (7, REPEAT(_utf8mb4 X'EFB7BA', 20), '', '');
+--error ER_NOT_SUPPORTED_YET
+UPDATE t SET ci = REPEAT(_utf8mb4 X'EFB7BA', 20) WHERE id = 1;
+SELECT id FROM t WHERE ci = 'abc' ORDER BY id;
+CREATE TABLE l (v VARCHAR(20) PRIMARY KEY);
+--error ER_NOT_SUPPORTED_YET
+INSERT INTO l VALUES (REPEAT(_utf8mb4 X'EFB7BA', 20));

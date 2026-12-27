@@ -66,3 +66,34 @@ SELECT id FROM i FORCE INDEX (s) WHERE s = 'b' ORDER BY id;
 id
 2
 3
+CREATE TABLE m (id INT PRIMARY KEY, u INT NOT NULL, v INT NOT NULL, UNIQUE KEY u (u), KEY v (v));
+INSERT INTO m VALUES (1, 10, 5), (2, 20, 5), (3, 30, 6);
+UPDATE m SET id = id + 100;
+SELECT id, u, v FROM m ORDER BY id;
+id	u	v
+101	10	5
+102	20	5
+103	30	6
+SELECT id FROM m FORCE INDEX (u) WHERE u = 10;
+id
+101
+SELECT id FROM m FORCE INDEX (v) WHERE v = 5 ORDER BY id;
+id
+101
+102
+UPDATE m SET id = id + 1;
+ERROR 23000: Duplicate entry '102' for key 'm.PRIMARY'
+UPDATE m SET id = id + 1 ORDER BY id DESC;
+SELECT id, u, v FROM m ORDER BY id;
+id	u	v
+102	10	5
+103	20	5
+104	30	6
+SET GLOBAL helios_read_path = 'row';
+UPDATE m FORCE INDEX (PRIMARY) SET v = 0 WHERE id IN (102, 103, 104) ORDER BY u DESC LIMIT 2;
+SELECT id, v FROM m ORDER BY id;
+id	v
+102	5
+103	0
+104	0
+SET GLOBAL helios_read_path = 'plan';

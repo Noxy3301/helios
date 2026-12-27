@@ -64,20 +64,24 @@ SELECT * FROM t ORDER BY id;
 
 # One statement probes 1,024 primary keys at a time. A taken key is reported
 # from a full batch and from the last one, though the message names another key.
+# Each statement has its own table: probing a key that was just deleted can end
+# in a conflict instead.
 SET cte_max_recursion_depth = 2000;
 CREATE TABLE big (id INT PRIMARY KEY, u INT NOT NULL, UNIQUE KEY u (u));
+CREATE TABLE big_last LIKE big;
+CREATE TABLE big_free LIKE big;
+CREATE TABLE big_twice LIKE big;
 INSERT INTO big VALUES (5, -5);
+INSERT INTO big_last VALUES (1030, -5);
 --replace_regex /entry '[0-9]*'/entry 'N'/
 --error ER_DUP_ENTRY
 INSERT INTO big WITH RECURSIVE r AS (SELECT 1 AS n UNION ALL SELECT n + 1 FROM r WHERE n < 1100) SELECT n, n FROM r;
-UPDATE big SET id = 1030;
 --replace_regex /entry '[0-9]*'/entry 'N'/
 --error ER_DUP_ENTRY
-INSERT INTO big WITH RECURSIVE r AS (SELECT 1 AS n UNION ALL SELECT n + 1 FROM r WHERE n < 1100) SELECT n, n FROM r;
-SELECT * FROM big;
-DELETE FROM big;
-INSERT INTO big WITH RECURSIVE r AS (SELECT 1 AS n UNION ALL SELECT n + 1 FROM r WHERE n < 1100) SELECT n, n FROM r;
-SELECT COUNT(*), SUM(id) FROM big FORCE INDEX (u) WHERE u > 0;
+INSERT INTO big_last WITH RECURSIVE r AS (SELECT 1 AS n UNION ALL SELECT n + 1 FROM r WHERE n < 1100) SELECT n, n FROM r;
+SELECT * FROM big_last;
+INSERT INTO big_free WITH RECURSIVE r AS (SELECT 1 AS n UNION ALL SELECT n + 1 FROM r WHERE n < 1100) SELECT n, n FROM r;
+SELECT COUNT(*), SUM(id) FROM big_free FORCE INDEX (u) WHERE u > 0;
 
 # An INSERT inside a stored function probes row by row.
 --delimiter |
@@ -159,8 +163,7 @@ SELECT id FROM t FORCE INDEX (u) WHERE u = 100;
 --connection default
 
 # Row 1030 of one statement repeats the UNIQUE value of row 5.
-DELETE FROM big;
 --replace_regex /entry '[0-9]*'/entry 'N'/
 --error ER_DUP_ENTRY
-INSERT INTO big WITH RECURSIVE r AS (SELECT 1 AS n UNION ALL SELECT n + 1 FROM r WHERE n < 1100) SELECT n, IF(n = 1030, 5, n) FROM r;
-SELECT COUNT(*) FROM big;
+INSERT INTO big_twice WITH RECURSIVE r AS (SELECT 1 AS n UNION ALL SELECT n + 1 FROM r WHERE n < 1100) SELECT n, IF(n = 1030, 5, n) FROM r;
+SELECT COUNT(*) FROM big_twice;

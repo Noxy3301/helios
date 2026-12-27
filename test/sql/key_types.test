@@ -1,12 +1,12 @@
 # Lookups and order on every key type, on the primary key and an index.
 SET time_zone = '+00:00';
-let $n = 13;
+let $n = 17;
 while ($n)
 {
-  let $type = `SELECT ELT($n, 'TINYINT', 'TINYINT UNSIGNED', 'INT UNSIGNED', 'BIGINT UNSIGNED', 'MEDIUMINT', 'MEDIUMINT UNSIGNED', 'DECIMAL(5,2)', 'FLOAT', 'DOUBLE', 'YEAR', 'TIME(2)', "ENUM('z','m','a')", "SET('z','m','a')")`;
-  let $low = `SELECT ELT($n, "'-128'", "'0'", "'0'", "'0'", "'-8388608'", "'0'", "'-999.99'", "'-1.5e10'", "'-1.5e300'", "'1901'", "'-838:59:59'", "'z'", "'z'")`;
-  let $mid = `SELECT ELT($n, "'-1'", "'127'", "'2147483647'", "'9223372036854775807'", "'-1'", "'8388607'", "'-0.01'", "'-0.5'", "'-0.5'", "'1999'", "'-00:00:00.5'", "'m'", "'m'")`;
-  let $up = `SELECT ELT($n, "'1'", "'128'", "'2147483648'", "'9223372036854775808'", "'255'", "'8388608'", "'0.5'", "'0.25'", "'0.25'", "'2000'", "'00:00:00.5'", "'a'", "'z,m'")`;
+  let $type = `SELECT ELT($n, 'TINYINT', 'TINYINT UNSIGNED', 'INT UNSIGNED', 'BIGINT UNSIGNED', 'MEDIUMINT', 'MEDIUMINT UNSIGNED', 'DECIMAL(5,2)', 'FLOAT', 'DOUBLE', 'YEAR', 'TIME(2)', "ENUM('z','m','a')", "SET('z','m','a')", 'SMALLINT', 'DATE', 'DATETIME(6)', 'TIMESTAMP(6)')`;
+  let $low = `SELECT ELT($n, "'-128'", "'0'", "'0'", "'0'", "'-8388608'", "'0'", "'-999.99'", "'-1.5e10'", "'-1.5e300'", "'1901'", "'-838:59:59'", "'z'", "'z'", "'-32768'", "'1000-01-01'", "'1000-01-01 00:00:00'", "'1970-01-01 00:00:01'")`;
+  let $mid = `SELECT ELT($n, "'-1'", "'127'", "'2147483647'", "'9223372036854775807'", "'-1'", "'8388607'", "'-0.01'", "'-0.5'", "'-0.5'", "'1999'", "'-00:00:00.5'", "'m'", "'m'", "'-1'", "'2024-12-31'", "'2024-12-31 23:59:59.999999'", "'2024-12-31 23:59:59.999999'")`;
+  let $up = `SELECT ELT($n, "'1'", "'128'", "'2147483648'", "'9223372036854775808'", "'255'", "'8388608'", "'0.5'", "'0.25'", "'0.25'", "'2000'", "'00:00:00.5'", "'a'", "'z,m'", "'256'", "'2025-01-01'", "'2025-01-01 00:00:00'", "'2025-01-01 00:00:00'")`;
   eval CREATE TABLE t$n (k $type PRIMARY KEY, s $type NOT NULL, KEY s (s));
   eval INSERT INTO t$n VALUES ($up, $low), ($low, $mid), ($mid, $up);
   let $c = 2;

@@ -203,3 +203,38 @@ id
 SELECT id FROM u FORCE INDEX (xy) WHERE x = 'last';
 id
 3
+CREATE TABLE pk (a INT, b INT, c INT NOT NULL, PRIMARY KEY (a, b), KEY b (b), KEY ca (c, a));
+INSERT INTO pk VALUES (1, 5, 7), (1, 2147483647, 7), (2, 5, 2147483647), (3, -1, 7);
+CREATE INDEX cba ON pk (c, b, a);
+UPDATE pk SET b = 6 WHERE a = 3;
+SELECT a, b, c FROM pk FORCE INDEX (b) WHERE b = 5 ORDER BY a;
+a	b	c
+1	5	7
+2	5	2147483647
+SELECT a, b, c FROM pk FORCE INDEX (b) WHERE b = 2147483647;
+a	b	c
+1	2147483647	7
+SELECT a, b, c FROM pk FORCE INDEX (ca) WHERE c = 7 ORDER BY a, b;
+a	b	c
+1	5	7
+1	2147483647	7
+3	6	7
+SELECT a, b, c FROM pk FORCE INDEX (cba) WHERE c = 7 AND b > 5 ORDER BY a;
+a	b	c
+1	2147483647	7
+3	6	7
+SELECT a, b, c FROM pk FORCE INDEX (cba) WHERE c = 2147483647;
+a	b	c
+2	5	2147483647
+CREATE TABLE d (id INT PRIMARY KEY, a INT NOT NULL, b INT NOT NULL, UNIQUE KEY k (a));
+INSERT INTO d VALUES (1, 10, 1), (2, 20, 2);
+DROP INDEX k ON d;
+INSERT INTO d VALUES (3, 10, 3);
+CREATE INDEX k ON d (b);
+SELECT id FROM d FORCE INDEX (k) WHERE b > 0 ORDER BY b;
+id
+1
+2
+3
+CREATE UNIQUE INDEX dup ON d (a);
+ERROR HY000: Got error 168 - 'backfill of index dup failed' from storage engine
