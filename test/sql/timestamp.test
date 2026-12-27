@@ -1,0 +1,23 @@
+# A TIMESTAMP is one moment for sessions in every time zone; a DATETIME is not.
+CREATE TABLE t (id INT PRIMARY KEY, ts TIMESTAMP(3) NOT NULL, d DATETIME NOT NULL, KEY ts (ts));
+SET time_zone = '+09:00';
+INSERT INTO t VALUES (1, '2025-01-02 00:00:00.123', '2025-01-02 00:00:00');
+SET time_zone = '-04:00';
+INSERT INTO t VALUES (2, '2025-01-01 12:00:00', '2025-01-01 12:00:00');
+SELECT * FROM t ORDER BY ts;
+SELECT id FROM t FORCE INDEX (ts) WHERE ts = '2025-01-01 11:00:00.123';
+UPDATE t SET ts = ts + INTERVAL 1 HOUR WHERE id = 2;
+SET time_zone = '+00:00';
+SELECT * FROM t ORDER BY ts;
+
+# DuckDB reads the stored UTC text, so it takes a TIMESTAMP only in UTC.
+--let $t = t
+--source include/offload.inc
+SET use_secondary_engine = FORCED;
+SELECT * FROM t ORDER BY ts;
+SET time_zone = '+09:00';
+--error 3889
+SELECT ts FROM t;
+SELECT d FROM t ORDER BY d;
+SET use_secondary_engine = ON, secondary_engine_cost_threshold = 0;
+SELECT ts FROM t ORDER BY ts;

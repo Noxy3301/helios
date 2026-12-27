@@ -20,6 +20,7 @@
 #include "sql/sql_class.h"
 #include "sql/sql_lex.h"
 #include "sql/table.h"
+#include "sql/tztime.h"
 #include "sql/visible_fields.h"
 
 #include "helios_field_types.h"
@@ -1120,6 +1121,14 @@ bool build_expr(Builder& b, Item* item, Resolved::Expr* out) {
     switch (item->type()) {
         case Item::FIELD_ITEM: {
             auto* field_item = down_cast<Item_field*>(item);
+            // DuckDB returns the stored UTC time and does not convert it.
+            if (field_item->field->type() == MYSQL_TYPE_TIMESTAMP) {
+                const Time_zone* zone = b.thd->time_zone();
+                if (zone->get_timezone_type() != Time_zone::TZ_OFFSET ||
+                    zone->get_timezone_offset() != 0) {
+                    return b.refuse("TIMESTAMP needs time_zone = '+00:00'");
+                }
+            }
             const Table_ref* table_ref = field_item->table_ref;
             auto found = b.relation_ids.find(table_ref);
             if (found == b.relation_ids.end()) {

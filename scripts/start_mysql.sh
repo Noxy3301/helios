@@ -99,8 +99,10 @@ kill "$BOOT_PID" 2>/dev/null || true
 wait "$BOOT_PID" 2>/dev/null || true
 sleep 3
 
+# DuckDB takes a TIMESTAMP column only from a session in UTC.
 nohup ./runtime_output_directory/mysqld --datadir="$DATA_DIR" --socket="$SOCKET" --port="$MYSQLD_PORT" \
   --pid-file="$PID_FILE" --default-storage-engine=helios \
+  --default-time-zone=+00:00 \
   --max-connections=16384 \
   --open-files-limit=65535 \
   --table-open-cache=8192 \

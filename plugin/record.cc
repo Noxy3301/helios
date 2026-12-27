@@ -15,6 +15,7 @@
 #include "sql/sql_const.h"
 #include "sql/sql_lex.h"
 #include "sql/table.h"
+#include "sql/tztime.h"
 
 // MySQL record <-> Helios row-byte conversion helpers used by DML and scan
 // paths.
@@ -22,6 +23,21 @@
 namespace {
 
 using helios::rpc::PaxType;
+
+// Rows hold a TIMESTAMP as UTC text. While this object lives, the session
+// writes and reads such text in UTC.
+class TimestampTimeZone {
+ public:
+  explicit TimestampTimeZone(THD *thd)
+      : zone_(thd->variables.time_zone), saved_(zone_) {
+    zone_ = my_tz_OFFSET0;
+  }
+  ~TimestampTimeZone() { zone_ = saved_; }
+
+ private:
+  Time_zone *&zone_;
+  Time_zone *saved_;
+};
 
 // Field objects address table->record[0]. Serving a row into another record
 // buffer (record[1], which INSERT ... ON DUPLICATE KEY UPDATE reads the
@@ -53,6 +69,7 @@ class MoveFieldOffset {
 }  // namespace
 
 bool ha_helios::set_write_buffer(uchar *buf) {
+  TimestampTimeZone utc(ha_thd());
   write_buffer_.clear();
   HeliosField::append_field(write_buffer_, reinterpret_cast<const char *>(buf),
                             table->s->null_bytes);
@@ -129,6 +146,7 @@ int ha_helios::set_fields_from_helios(uchar *buf,
                                             const std::byte *const read_buf,
                                             const size_t read_buf_size) {
   MoveFieldOffset field_offset(table, buf - table->record[0]);
+  TimestampTimeZone utc(ha_thd());
 
   // Clear BLOB data from the previous row.
   blobroot.ClearForReuse();
