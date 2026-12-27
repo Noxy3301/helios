@@ -592,118 +592,49 @@ int ha_helios::execute_prev_key(uchar *buf, HeliosTransaction *tx) {
 }
 
 int ha_helios::execute_prefix_last(uchar *buf, HeliosTransaction *tx) {
-  if (current_plan_.find_flag == HA_READ_PREFIX_LAST_OR_PREV) {
-    const std::string &prefix = current_plan_.packed_same_key_prefix;
-    const std::string &prefix_end = current_plan_.packed_same_key_end;
-
-    if (current_plan_.is_primary) {
-      // Push LIMIT only when the server can also apply the SELECT WHERE.
-      const KEY *key = &table->key_info[active_index];
-      RangeScanLimit scan_limit = range_scan_limit_for_order(
-          ha_thd(), key, current_plan_.used_key_parts,
-          !select_scan_limit_is_safe(ha_thd(), table));
-      // The read-plan compiler asks for the forward, unlimited range and
-      // MySQL applies ORDER BY, LIMIT and WHERE above the handler (see
-      // execute_range). The DSL names the limit and direction it wants.
-      if (statement_uses_read_plan(ha_thd()) && !tx->tx_plan_used()) {
-        scan_limit = RangeScanLimit{};
-      }
-      const bool push_desc_limit =
-          (scan_limit.row_limit == 1 && scan_limit.reverse_scan);
-
-      // Prefix-last can use reverse scan for ORDER BY ... DESC LIMIT 1.
-      auto key_values = tx->get_matching_keys_and_values_in_range(
-          prefix, prefix_end,
-          push_desc_limit ? static_cast<uint64_t>(scan_limit.row_limit) : 0,
-          push_desc_limit);
-      if (key_values.empty()) {
-        // HA_READ_PREFIX_LAST_OR_PREV may fall back to the previous prefix.
-        key_values = tx->get_matching_keys_and_values_in_range(
-            "", prefix,
-            push_desc_limit ? static_cast<uint64_t>(scan_limit.row_limit) : 0,
-            push_desc_limit);
-      }
-      for (auto &kv : key_values) {
-        secondary_index_results_.push_back(kv.first);
-        secondary_index_payloads_.push_back(std::move(kv.second));
-      }
-    } else {
-      secondary_index_results_ = tx->get_matching_primary_keys_in_range(
-          current_index_name, prefix, prefix_end);
-      if (secondary_index_results_.empty()) {
-        secondary_index_results_ = tx->get_matching_primary_keys_in_range(
-            current_index_name, "", prefix);
-      }
-      batch_fetch_secondary_payloads(tx);
-    }
-
-    if (tx->is_aborted()) {
-      return abort_errno(tx);
-    }
-
-    if (secondary_index_results_.empty()) {
-      return HA_ERR_END_OF_FILE;
-    }
-
-    current_position_in_index_ = secondary_index_results_.size() - 1;
-    return fetch_and_set_current_result(buf, tx);
+  const auto &prefix = current_plan_.packed_same_key_prefix;
+  const auto &prefix_end = current_plan_.packed_same_key_end;
+  // A statement's read plan fetches the whole range forward, so asking for one
+  // row backward would miss what it fetched.
+  bool push_desc_limit = false;
+  if (!statement_uses_read_plan(ha_thd()) || tx->tx_plan_used()) {
+    const auto limit = range_scan_limit_for_order(
+        ha_thd(), &table->key_info[active_index], current_plan_.used_key_parts,
+        !select_scan_limit_is_safe(ha_thd(), table));
+    push_desc_limit = limit.row_limit == 1 && limit.reverse_scan;
   }
 
-  // range scan mode
   if (current_plan_.is_primary) {
-    // Push LIMIT only when the server can also apply the SELECT WHERE.
-    const KEY *key = &table->key_info[active_index];
-    RangeScanLimit scan_limit = range_scan_limit_for_order(
-        ha_thd(), key, current_plan_.used_key_parts,
-        !select_scan_limit_is_safe(ha_thd(), table));
-    // The read-plan compiler asks for the forward, unlimited range and
-    // MySQL applies ORDER BY, LIMIT and WHERE above the handler (see
-    // execute_range). The DSL names the limit and direction it wants.
-    if (statement_uses_read_plan(ha_thd()) && !tx->tx_plan_used()) {
-      scan_limit = RangeScanLimit{};
-    }
-    const bool push_desc_limit =
-        (scan_limit.row_limit == 1 && scan_limit.reverse_scan);
-
-    // The prefix-last fetch only uses DESC LIMIT 1.
-    auto key_values = tx->get_matching_keys_and_values_in_range(
-        current_plan_.packed_same_key_prefix,
-        current_plan_.packed_same_key_end,
-        push_desc_limit ? static_cast<uint64_t>(scan_limit.row_limit) : 0,
-        push_desc_limit);
-    for (auto &kv : key_values) {
-      secondary_index_results_.push_back(kv.first);
-      secondary_index_payloads_.push_back(std::move(kv.second));
+    auto rows = tx->get_matching_keys_and_values_in_range(
+        prefix, prefix_end, push_desc_limit ? 1 : 0, push_desc_limit);
+    for (auto &row : rows) {
+      secondary_index_results_.push_back(std::move(row.first));
+      secondary_index_payloads_.push_back(std::move(row.second));
     }
   } else {
-    // A prefix-last probe may hit a cached reverse LIMIT 1 secondary scan.
-    const KEY *key = &table->key_info[active_index];
-    RangeScanLimit scan_limit = range_scan_limit_for_order(
-        ha_thd(), key, current_plan_.used_key_parts,
-        !select_scan_limit_is_safe(ha_thd(), table));
-    if (statement_uses_read_plan(ha_thd()) && !tx->tx_plan_used()) {
-      scan_limit = RangeScanLimit{};
-    }
-    const bool push_desc_limit =
-        (scan_limit.row_limit == 1 && scan_limit.reverse_scan);
-
     secondary_index_results_ = tx->get_matching_primary_keys_in_range(
-        current_index_name, current_plan_.packed_same_key_prefix,
-        current_plan_.packed_same_key_end, push_desc_limit ? 1 : 0,
+        current_index_name, prefix, prefix_end, push_desc_limit ? 1 : 0,
         push_desc_limit);
     batch_fetch_secondary_payloads(tx);
   }
+  if (tx->is_aborted()) return abort_errno(tx);
 
-  if (tx->is_aborted()) {
-    return abort_errno(tx);
+  // The scan goes on below the prefix when its rows run out.
+  if (current_plan_.find_flag == HA_READ_PREFIX_LAST_OR_PREV) {
+    index_cursor_active_ = true;
+    index_cursor_reverse_ = true;
+    index_cursor_secondary_ = !current_plan_.is_primary;
+    index_cursor_end_key_ = prefix;
   }
 
   if (secondary_index_results_.empty()) {
-    return HA_ERR_END_OF_FILE;
+    if (!index_cursor_active_) return HA_ERR_END_OF_FILE;
+    if (!refill_index_cursor(tx)) {
+      return tx->is_aborted() ? abort_errno(tx) : HA_ERR_END_OF_FILE;
+    }
+  } else {
+    current_position_in_index_ = secondary_index_results_.size() - 1;
   }
-
-  // get the last element
-  current_position_in_index_ = secondary_index_results_.size() - 1;
   return fetch_and_set_current_result(buf, tx);
 }
 
