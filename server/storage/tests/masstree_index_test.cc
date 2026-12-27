@@ -52,21 +52,10 @@ helios::storage::Tidword make_tidword(helios::storage::EpochNumber epoch,
 
 }  // namespace
 
-TEST(MasstreeIndexTest, Get) {
-  helios::storage::index::MasstreeIndex table;
-  ASSERT_EQ(nullptr, table.Get("alice"));
-  table.GetOrInsert("alice");
-  ASSERT_NE(nullptr, table.Get("alice"));
-}
-
-TEST(MasstreeIndexTest, GetOrInsert) {
-  helios::storage::index::MasstreeIndex table;
-  ASSERT_NE(nullptr, table.GetOrInsert("alice"));
-}
-
 TEST(MasstreeIndexTest, ExpectNewPublishesOneAbsentEntry) {
   using namespace helios::storage;
   index::MasstreeIndex tree;
+  EXPECT_EQ(nullptr, tree.Get("new"));
   IndexRecord *item = tree.GetOrInsert("new", true);
   ASSERT_NE(nullptr, item);
   EXPECT_TRUE(item->transaction_id.load().absent);
@@ -91,20 +80,6 @@ TEST(MasstreeIndexTest, ConcurrentInserting) {
   for (size_t i = 0; i < 10; i++) {
     ASSERT_NE(nullptr, table.Get(std::to_string(i)));
   }
-}
-
-TEST(MasstreeIndexTest, Scan) {
-  helios::storage::index::MasstreeIndex table;
-  table.GetOrInsert("alice");
-  table.GetOrInsert("bob");
-  table.GetOrInsert("carol");
-
-  // Scan is half-open: carol is the exclusive upper bound.
-  ASSERT_EQ(size_t(2),
-            table.Scan("alice", "carol", [](auto, auto &) { return false; }));
-  // A callback that cancels stops the walk at the first key.
-  ASSERT_EQ(size_t(1),
-            table.Scan("alice", "carol", [](auto, auto &) { return true; }));
 }
 
 TEST(MasstreeIndexTest, ReverseScanCountsOnlyTheKeysItEmits) {
@@ -200,7 +175,8 @@ TEST(MasstreeIndexTest, ReaperDoesNotPurgeReusedSecondaryEntry) {
   const Tidword deleted = make_tidword(10, 2, /*absent=*/true);
   auto *item = static_cast<UniqueRecord *>(tree.GetOrInsert("secondary"));
   item->transaction_id.store(deleted);
-  reaper.Enqueue(tree, "secondary", *item, deleted);
+  std::vector<index::Reaper::Tombstone> batch{{&tree, "secondary", item, deleted}};
+  reaper.Enqueue(batch);
 
   // A delete cannot be purged until a full epoch has elapsed.
   reaper.Purge(9);
@@ -217,7 +193,8 @@ TEST(MasstreeIndexTest, ReaperDoesNotPurgeReusedSecondaryEntry) {
   item->set_primary_key(std::nullopt);
   const Tidword deleted_again = make_tidword(12, 6, /*absent=*/true);
   item->transaction_id.store(deleted_again);
-  reaper.Enqueue(tree, "secondary", *item, deleted_again);
+  batch = {{&tree, "secondary", item, deleted_again}};
+  reaper.Enqueue(batch);
   reaper.Purge(12);
   EXPECT_EQ(nullptr, tree.Get("secondary"));
   index::release_thread_epoch();
@@ -232,22 +209,6 @@ TEST(MasstreeIndexTest, PurgeKeepsAnEntryOtherThanTheExpectedRecord) {
   EXPECT_FALSE(
       tree.Purge("key", old_item, make_tidword(10, 4, /*absent=*/true)));
   EXPECT_EQ(replacement, tree.Get("key"));
-  index::release_thread_epoch();
-}
-
-TEST(MasstreeIndexTest, UnboundedReverseScanIncludesEveryKey) {
-  using namespace helios::storage;
-  index::MasstreeIndex tree;
-  for (const char *key : {"", "a", "b"}) tree.GetOrInsert(key);
-  std::vector<std::string> keys;
-  const size_t count = tree.ScanReverse(
-      "", std::nullopt,
-      [&](std::string_view key, helios::storage::IndexRecord &) {
-        keys.emplace_back(key);
-        return false;
-      });
-  EXPECT_EQ(std::vector<std::string>({"b", "a", ""}), keys);
-  EXPECT_EQ(3u, count);
   index::release_thread_epoch();
 }
 

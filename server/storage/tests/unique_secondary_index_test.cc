@@ -5,81 +5,32 @@
  * That a unique secondary index rejects a duplicate secondary key.
  */
 
-#include <filesystem>
-#include <memory>
 #include <string>
-
-#include "helios/config.h"
-#include "helios/database.h"
-#include "helios/index.h"
+#include <vector>
 
 #include "db_helper.h"
-#include "gtest/gtest.h"
 
 namespace {
 
-using helios::storage::IndexConstraint;
+class UniqueSecondaryIndexTest : public TestHelper::UsersTest {
+ protected:
+  void check_duplicate() {
+    EXPECT_FALSE(TestHelper::CommitWrites(*db_, {{"users", "b", "Bob"}},
+                                          {{"users", "email", "x", "b"}}));
+    EXPECT_FALSE(TestHelper::Read(*db_, "users", "b"));
+    EXPECT_EQ(TestHelper::ReadIndex(*db_, "users", "email", "x"),
+              std::vector<std::string>{"a"});
+  }
+};
 
-bool WriteRowAndSecondary(helios::storage::Database &db,
-                          const std::string &table_name,
-                          const std::string &primary_key,
-                          const std::string &value,
-                          const std::string &index_name,
-                          const std::string &secondary_key) {
-  return TestHelper::CommitWrites(
-      db, {{table_name, primary_key, value}},
-      {{table_name, index_name, secondary_key, primary_key, false}});
+TEST_F(UniqueSecondaryIndexTest, RejectsDuplicatesBeforeAndAfterRecovery) {
+  ASSERT_TRUE(db_->CreateSecondaryIndex(
+      "users", "email", helios::storage::IndexConstraint::kUnique));
+  ASSERT_TRUE(TestHelper::CommitWrites(*db_, {{"users", "a", "Alice"}},
+                                       {{"users", "email", "x", "a"}}));
+  check_duplicate();
+  restart();
+  check_duplicate();
 }
 
 }  // namespace
-
-class UniqueSecondaryIndexTest : public ::testing::Test {
- protected:
-  helios::storage::Config config_;
-
-  void SetUp() override {
-    std::filesystem::remove_all(config_.work_dir);
-    config_.epoch_duration_ms = 100;
-    config_.wal_segment_bytes = 1u << 20;
-  }
-
-  void TearDown() override { std::filesystem::remove_all(config_.work_dir); }
-};
-
-TEST_F(UniqueSecondaryIndexTest, UniqueIndexRejectsDuplicateSecondaryKey) {
-  config_.work_dir = "./helios_unique_secondary_index_test_logs";
-  std::filesystem::remove_all(config_.work_dir);
-
-  helios::storage::Database db(config_);
-  ASSERT_TRUE(TestHelper::CreateTable(db, "users"));
-  ASSERT_TRUE(
-      db.CreateSecondaryIndex("users", "email_idx", IndexConstraint::kUnique));
-
-  ASSERT_TRUE(WriteRowAndSecondary(db, "users", "user1", "Alice", "email_idx",
-                                   "alice@example.com"));
-  EXPECT_FALSE(WriteRowAndSecondary(db, "users", "user2", "Bob", "email_idx",
-                                    "alice@example.com"));
-}
-
-TEST_F(UniqueSecondaryIndexTest,
-       RecoveryRestoresUniqueIndexConstraintFromLogs) {
-  {
-    helios::storage::Database db(config_);
-    ASSERT_TRUE(TestHelper::CreateTable(db, "users"));
-    ASSERT_TRUE(db.CreateSecondaryIndex("users", "email_idx",
-                                        IndexConstraint::kUnique));
-
-    ASSERT_TRUE(WriteRowAndSecondary(db, "users", "user1", "Alice", "email_idx",
-                                     "alice@example.com"));
-  }
-
-  helios::storage::Database recovered_db(config_);
-
-  const auto recovered = TestHelper::ReadIndex(
-      recovered_db, "users", "email_idx", "alice@example.com");
-  ASSERT_EQ(recovered.size(), 1u);
-  EXPECT_EQ(recovered[0], "user1");
-
-  EXPECT_FALSE(WriteRowAndSecondary(recovered_db, "users", "user2", "Bob",
-                                    "email_idx", "alice@example.com"));
-}

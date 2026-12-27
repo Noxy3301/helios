@@ -4,6 +4,7 @@
  */
 
 #include <string>
+#include <vector>
 
 #include "gtest/gtest.h"
 #include "index/masstree_index.h"
@@ -27,7 +28,8 @@ class ReaperTest : public ::testing::Test {
     deleted.absent = true;
     auto *item = tree_.GetOrInsert(key);
     item->transaction_id.store(deleted);
-    reaper_.Enqueue(tree_, key, *item, deleted);
+    std::vector<index::Reaper::Tombstone> batch{{&tree_, key, item, deleted}};
+    reaper_.Enqueue(batch);
     return item;
   }
 };

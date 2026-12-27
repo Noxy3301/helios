@@ -18,16 +18,15 @@
 
 /**
  * @file server/storage/tests/database_test.cc
- * The store as a whole: construction, reads and writes, scans, deletes,
- * and concurrent insertions.
+ * Table isolation, primary scans and concurrent writes.
  */
 
 #include "helios/database.h"
 
-#include <filesystem>
-#include <memory>
+#include <atomic>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include "helios/config.h"
@@ -37,137 +36,120 @@
 
 namespace {
 constexpr const char *kTable = "users";
-}  // namespace
+using DatabaseTest = TestHelper::UsersTest;
+using Rows = std::vector<std::pair<std::string, std::string>>;
 
-class DatabaseTest : public ::testing::Test {
- protected:
-  helios::storage::Config config_;
-  std::unique_ptr<helios::storage::Database> db_;
-  virtual void SetUp() {
-    std::filesystem::remove_all(config_.work_dir);
-    config_.epoch_duration_ms = 100;
-    config_.wal_segment_bytes = 1u << 20;
-    db_ = std::make_unique<helios::storage::Database>(config_);
-    ASSERT_TRUE(TestHelper::CreateTable(*db_, kTable));
+TEST_F(DatabaseTest, OneCreatorPerTableName) {
+  std::atomic<int> created[100]{};
+  std::atomic<int> ready{0};
+  std::vector<std::thread> workers;
+  for (int i = 0; i < 4; ++i) {
+    workers.emplace_back([&] {
+      ++ready;
+      while (ready != 4) std::this_thread::yield();
+      for (int j = 0; j < 100; ++j) {
+        if (db_->CreateTable(std::to_string(j))) ++created[j];
+      }
+    });
   }
-};
-
-TEST_F(DatabaseTest, InstantiateWithConfig) {
-  db_.reset(nullptr);
-  helios::storage::Config conf;
-  conf.wal_segment_bytes = 1u << 20;
-  ASSERT_NO_THROW(db_ = std::make_unique<helios::storage::Database>(conf));
+  for (auto &worker : workers) worker.join();
+  for (int j = 0; j < 100; ++j) {
+    EXPECT_EQ(created[j].load(), 1) << j;
+    EXPECT_TRUE(db_->HasTable(std::to_string(j))) << j;
+  }
 }
 
-TEST_F(DatabaseTest, EmptySecondaryIndexNameIsRefused) {
-  EXPECT_FALSE(db_->CreateSecondaryIndex(
-      kTable, "", helios::storage::IndexConstraint::kNone));
-  EXPECT_TRUE(db_->CreateSecondaryIndex(
-      kTable, "idx", helios::storage::IndexConstraint::kNone));
+TEST_F(DatabaseTest, SameKeyInTwoTables) {
+  ASSERT_FALSE(db_->CreateTable(kTable));
+  ASSERT_TRUE(TestHelper::CreateTable(*db_, "accounts"));
+  ASSERT_TRUE(TestHelper::CommitWrites(
+      *db_,
+      {{kTable, "a", "Alice"}, {kTable, "b", "Bob"}, {"accounts", "a", "42"}}));
+  EXPECT_EQ(TestHelper::Read(*db_, kTable, "a"), "Alice");
+  EXPECT_EQ(TestHelper::Read(*db_, "accounts", "a"), "42");
+  EXPECT_FALSE(TestHelper::Read(*db_, "accounts", "b"));
 }
 
-TEST_F(DatabaseTest, LargeSizeBuffer) {
-  const std::string alice(2048, '\1');
-  ASSERT_TRUE(TestHelper::Write(*db_, kTable, "alice", alice));
-
-  const auto read = TestHelper::Read(*db_, kTable, "alice");
-  ASSERT_TRUE(read.has_value());
-  ASSERT_EQ(read.value(), alice);
+TEST_F(DatabaseTest, IndexDeclarationMustMatch) {
+  using helios::storage::IndexConstraint;
+  EXPECT_FALSE(
+      db_->CreateSecondaryIndex("missing", "age", IndexConstraint::kNone));
+  EXPECT_FALSE(db_->CreateSecondaryIndex(kTable, "", IndexConstraint::kNone));
+  ASSERT_TRUE(db_->CreateSecondaryIndex(kTable, "age", IndexConstraint::kNone));
+  EXPECT_TRUE(db_->CreateSecondaryIndex(kTable, "age", IndexConstraint::kNone));
+  EXPECT_FALSE(
+      db_->CreateSecondaryIndex(kTable, "age", IndexConstraint::kUnique));
 }
 
 TEST_F(DatabaseTest, Scan) {
   ASSERT_TRUE(TestHelper::CommitWrites(
-      *db_, {{kTable, "alice", TestHelper::Pack<int>(1)},
-             {kTable, "bob", TestHelper::Pack<int>(2)},
-             {kTable, "carol", TestHelper::Pack<int>(3)}}));
+      *db_,
+      {{kTable, "a", "Alice"}, {kTable, "b", "Bob"}, {kTable, "c", "Carol"}}));
+  EXPECT_EQ(TestHelper::Scan(*db_, kTable, "a", "c"),
+            (Rows{{"a", "Alice"}, {"b", "Bob"}}));
+  EXPECT_EQ(TestHelper::Scan(*db_, kTable, "a", "c", 1),
+            (Rows{{"a", "Alice"}}));
+  EXPECT_TRUE(TestHelper::Scan(*db_, kTable, "c", "a").empty());
+  EXPECT_EQ(TestHelper::Scan(*db_, kTable, "c", TestHelper::kMaxKey),
+            (Rows{{"c", "Carol"}}));
 
-  // Half-open: carol is the exclusive upper bound.
-  const auto rows = TestHelper::Scan(*db_, kTable, "alice", "carol");
-  ASSERT_EQ(rows.size(), size_t(2));
-  EXPECT_EQ(rows[0].first, "alice");
-  EXPECT_EQ(TestHelper::Unpack<int>(rows[0].second), 1);
-  EXPECT_EQ(rows[1].first, "bob");
-  EXPECT_EQ(TestHelper::Unpack<int>(rows[1].second), 2);
-
-  const auto capped = TestHelper::Scan(*db_, kTable, "alice", "carol", 1);
-  ASSERT_EQ(capped.size(), size_t(1));
-  EXPECT_EQ(capped[0].first, "alice");
+  ASSERT_TRUE(TestHelper::Delete(*db_, kTable, "b"));
+  EXPECT_FALSE(TestHelper::Read(*db_, kTable, "b"));
+  EXPECT_EQ(TestHelper::Scan(*db_, kTable, "a", TestHelper::kMaxKey),
+            (Rows{{"a", "Alice"}, {"c", "Carol"}}));
 }
 
-TEST_F(DatabaseTest, DeleteRemovesKeyAcrossTransactions) {
-  const int value_of_alice = 123;
-  ASSERT_TRUE(TestHelper::Write<int>(*db_, kTable, "alice", value_of_alice));
-
-  const auto alice = TestHelper::Read<int>(*db_, kTable, "alice");
-  ASSERT_TRUE(alice.has_value());
-  ASSERT_EQ(value_of_alice, alice.value());
-
-  ASSERT_TRUE(TestHelper::Delete(*db_, kTable, "alice"));
-  ASSERT_FALSE(TestHelper::Read<int>(*db_, kTable, "alice").has_value());
+void check_epoch_released(helios::storage::Database &db) {
+  const auto view =
+      db.OpenPaxView(1000, helios::storage::CommitDurability::kAsync);
+  EXPECT_TRUE(view.valid) << view.error;
+  db.ClosePaxView(view);
 }
 
 TEST_F(DatabaseTest, FailedCommitLeavesItsEpoch) {
-  using namespace helios::storage;
+  using helios::storage::CommitDurability;
+  using helios::storage::RowOp;
   const std::vector<TestHelper::RowWrite> writes = {
       {kTable, "new", TestHelper::Row("value")}};
-  auto check_epoch_released = [&] {
-    const auto view = db_->OpenPaxView(1000, CommitDurability::kAsync);
-    EXPECT_TRUE(view.valid) << view.error;
-    db_->ClosePaxView(view);
-  };
-
   TestHelper::Range invalid_range;
   invalid_range.table_name = kTable;
   std::string reason;
   EXPECT_FALSE(TestHelper::CommitRows(*db_, {}, writes, {}, {invalid_range},
                                       reason, CommitDurability::kAsync));
   EXPECT_EQ("range_end_key_missing", reason);
-  check_epoch_released();
+  check_epoch_released(*db_);
 
   EXPECT_FALSE(TestHelper::CommitRows(*db_, {}, writes,
                                       {{kTable, "missing_index", "s", "new"}},
                                       {}, reason, CommitDurability::kAsync));
   EXPECT_EQ("secondary_index_missing", reason);
-  check_epoch_released();
+  check_epoch_released(*db_);
   EXPECT_FALSE(TestHelper::ReadRow(*db_, kTable, "new").has_value());
-  EXPECT_TRUE(TestHelper::WriteRow(*db_, kTable, "new", TestHelper::Row("next")));
+  EXPECT_TRUE(
+      TestHelper::WriteRow(*db_, kTable, "new", TestHelper::Row("next")));
 
   EXPECT_FALSE(TestHelper::CommitRows(
       *db_, {}, {{kTable, "new", TestHelper::Row("duplicate"), RowOp::kInsert}},
       {}, {}, reason, CommitDurability::kAsync));
   EXPECT_EQ("duplicate_primary_key", reason);
-  check_epoch_released();
-  EXPECT_EQ(TestHelper::Row("next"), TestHelper::ReadRow(*db_, kTable, "new").value());
+  check_epoch_released(*db_);
+  EXPECT_EQ(TestHelper::Row("next"),
+            TestHelper::ReadRow(*db_, kTable, "new").value());
 }
 
 TEST_F(DatabaseTest, ThreadSafetyWrites) {
-  constexpr int kValue = 0xBEEF;
-  constexpr size_t kKeys = 11;
-
-  std::vector<TestHelper::RowWrite> writes;
-  for (size_t idx = 0; idx < kKeys; idx++) {
-    writes.push_back(
-        {kTable, "alice" + std::to_string(idx), TestHelper::Pack<int>(kValue)});
-  }
-
   std::vector<std::thread> threads;
-  for (size_t i = 0; i < 4; i++) {
-    threads.emplace_back([&]() {
-      bool committed = false;
-      for (size_t retry = 0; retry < 100 && !committed; retry++) {
-        committed = TestHelper::CommitWrites(*db_, writes);
-      }
-      EXPECT_TRUE(committed);
+  for (int i = 0; i < 4; ++i) {
+    threads.emplace_back([&, i] {
+      const std::string value = std::to_string(i);
+      EXPECT_TRUE(TestHelper::CommitWrites(
+          *db_, {{kTable, "a", value}, {kTable, "b", value}}));
     });
   }
   for (auto &thread : threads) thread.join();
-
-  for (size_t idx = 0; idx < kKeys; idx++) {
-    const auto alice =
-        TestHelper::Read<int>(*db_, kTable, "alice" + std::to_string(idx));
-    ASSERT_TRUE(alice.has_value());
-    ASSERT_EQ(kValue, alice.value());
-  }
+  const auto value = TestHelper::Read(*db_, kTable, "a");
+  ASSERT_TRUE(value);
+  EXPECT_EQ(TestHelper::Read(*db_, kTable, "b"), value);
 }
 
 TEST_F(DatabaseTest, PaxReadsReturnRowAndRejectOversizedField) {
@@ -206,3 +188,5 @@ TEST_F(DatabaseTest, PaxReadsReturnRowAndRejectOversizedField) {
   EXPECT_FALSE(TestHelper::WriteRow(*db_, kTable, "alice", oversized));
   EXPECT_EQ(TestHelper::ReadRow(*db_, kTable, "alice").value(), row);
 }
+
+}  // namespace

@@ -8,6 +8,7 @@
 #define HELIOS_STORAGE_TESTS_DB_HELPER_H
 
 #include <cstring>
+#include <memory>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -21,6 +22,7 @@
 #include "helios/read.h"
 
 #include "gtest/gtest.h"
+#include "temp_dir.h"
 
 // Drives the read and commit API the way the query layer does: observe, then
 // submit the observations as the read set along with the writes. Every call
@@ -140,6 +142,23 @@ inline bool CreateTable(helios::storage::Database &db, std::string_view name,
   db.ReleaseThreadEpoch();
   return installed;
 }
+
+class UsersTest : public ::testing::Test {
+ protected:
+  TempDir dir_;
+  helios::storage::Config config_ = dir_.config();
+  std::unique_ptr<helios::storage::Database> db_;
+
+  void SetUp() override {
+    restart();
+    ASSERT_TRUE(CreateTable(*db_, "users"));
+  }
+
+  void restart() {
+    db_.reset();
+    db_ = std::make_unique<helios::storage::Database>(config_);
+  }
+};
 
 // The host bytes of a scalar, as a test row payload.
 template <typename T>
