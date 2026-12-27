@@ -1,0 +1,166 @@
+# A key that is already taken: which statement reports it, and what remains.
+CREATE TABLE t (id INT PRIMARY KEY, u INT NOT NULL, v INT, UNIQUE KEY u (u));
+INSERT INTO t VALUES (1, 10, 1), (2, 20, 2);
+--connect (other, 127.0.0.1, root, , duplicate_key, 3307)
+--connection default
+
+let $i = 2;
+while ($i)
+{
+  let $path = `SELECT ELT($i, 'plan', 'row')`;
+  eval SET GLOBAL helios_read_path = '$path';
+  --error ER_DUP_ENTRY
+  INSERT INTO t VALUES (1, 30, 0);
+  --error ER_DUP_ENTRY
+  INSERT INTO t VALUES (3, 10, 0);
+  --error ER_DUP_ENTRY
+  INSERT INTO t VALUES (3, 30, 0), (3, 31, 0);
+  --error ER_DUP_ENTRY
+  INSERT INTO t VALUES (3, 30, 0), (4, 30, 0);
+  --error ER_DUP_ENTRY
+  UPDATE t SET u = 10 WHERE id = 2;
+  INSERT IGNORE INTO t VALUES (1, 30, 0), (3, 10, 0);
+  UPDATE IGNORE t SET u = 10 WHERE id = 2;
+  SELECT * FROM t ORDER BY id;
+  dec $i;
+}
+
+# A refused statement leaves nothing for a later COMMIT.
+BEGIN;
+--error ER_DUP_ENTRY
+INSERT INTO t VALUES (3, 10, 3);
+COMMIT;
+BEGIN;
+--error ER_DUP_ENTRY
+UPDATE t SET u = 10 WHERE id = 2;
+COMMIT;
+BEGIN;
+INSERT INTO t VALUES (5, 50, 5);
+--error ER_DUP_ENTRY
+INSERT INTO t VALUES (6, 50, 6);
+ROLLBACK;
+SELECT * FROM t ORDER BY id;
+
+# REPLACE and ON DUPLICATE KEY UPDATE move the index entry with the row.
+REPLACE INTO t VALUES (1, 11, 3);
+INSERT INTO t VALUES (2, 99, 9) ON DUPLICATE KEY UPDATE u = 21, v = 4;
+INSERT INTO t VALUES (3, 30, 5) ON DUPLICATE KEY UPDATE v = 9;
+SELECT * FROM t ORDER BY id;
+SELECT id FROM t FORCE INDEX (u) WHERE u = 10;
+SELECT id FROM t FORCE INDEX (u) WHERE u = 20;
+SELECT id FROM t FORCE INDEX (u) WHERE u IN (11, 21) ORDER BY id;
+
+# A key that was freed can be taken again, also in the same transaction.
+BEGIN;
+DELETE FROM t WHERE id = 1;
+INSERT INTO t VALUES (1, 11, 6);
+INSERT INTO t VALUES (4, 40, 7);
+DELETE FROM t WHERE id = 4;
+INSERT INTO t VALUES (4, 41, 8);
+COMMIT;
+DELETE FROM t WHERE id = 4;
+INSERT INTO t VALUES (5, 41, 8);
+SELECT * FROM t ORDER BY id;
+
+# One statement probes 1,024 primary keys at a time. A taken key is reported
+# from a full batch and from the last one, though the message names another key.
+SET cte_max_recursion_depth = 2000;
+CREATE TABLE big (id INT PRIMARY KEY, u INT NOT NULL, UNIQUE KEY u (u));
+INSERT INTO big VALUES (5, -5);
+--replace_regex /entry '[0-9]*'/entry 'N'/
+--error ER_DUP_ENTRY
+INSERT INTO big WITH RECURSIVE r AS (SELECT 1 AS n UNION ALL SELECT n + 1 FROM r WHERE n < 1100) SELECT n, n FROM r;
+UPDATE big SET id = 1030;
+--replace_regex /entry '[0-9]*'/entry 'N'/
+--error ER_DUP_ENTRY
+INSERT INTO big WITH RECURSIVE r AS (SELECT 1 AS n UNION ALL SELECT n + 1 FROM r WHERE n < 1100) SELECT n, n FROM r;
+SELECT * FROM big;
+DELETE FROM big;
+INSERT INTO big WITH RECURSIVE r AS (SELECT 1 AS n UNION ALL SELECT n + 1 FROM r WHERE n < 1100) SELECT n, n FROM r;
+SELECT COUNT(*), SUM(id) FROM big FORCE INDEX (u) WHERE u > 0;
+
+# An INSERT inside a stored function probes row by row.
+--delimiter |
+CREATE FUNCTION f(id INT, u INT) RETURNS INT DETERMINISTIC
+BEGIN INSERT INTO t VALUES (id, u, 0); RETURN 1; END|
+--delimiter ;
+--error ER_DUP_ENTRY
+SELECT f(1, 100);
+--error ER_DUP_ENTRY
+SELECT f(100, 11);
+
+# Two transactions insert the same key: the second to commit fails.
+BEGIN;
+INSERT INTO t VALUES (7, 70, 1);
+--connection other
+BEGIN;
+INSERT INTO t VALUES (7, 71, 2);
+--connection default
+COMMIT;
+--connection other
+--error ER_ERROR_DURING_COMMIT
+COMMIT;
+SELECT * FROM t WHERE id = 7;
+
+# A duplicate behind a stale read is a conflict to retry, not a duplicate.
+BEGIN;
+SELECT v FROM t WHERE id = 2;
+--connection default
+BEGIN;
+UPDATE t SET v = 5 WHERE id = 2;
+INSERT INTO t VALUES (8, 80, 1);
+COMMIT;
+--connection other
+--error ER_LOCK_DEADLOCK
+INSERT INTO t VALUES (8, 81, 2);
+ROLLBACK;
+SELECT * FROM t WHERE id = 8;
+--connection default
+
+# unique_checks = 0 skips the probe, so the commit reports the duplicate.
+SET unique_checks = 0;
+--error ER_DUP_ENTRY
+INSERT INTO t VALUES (9, 90, 0), (10, 90, 0);
+BEGIN;
+INSERT INTO t VALUES (9, 80, 0);
+--error ER_ERROR_DURING_COMMIT
+COMMIT;
+BEGIN;
+INSERT INTO t VALUES (8, 90, 0);
+--error ER_ERROR_DURING_COMMIT
+COMMIT;
+BEGIN;
+UPDATE t SET u = 80 WHERE id = 2;
+--error ER_ERROR_DURING_COMMIT
+COMMIT;
+SELECT * FROM t ORDER BY id;
+
+# A new key that moves before the commit takes only its last value.
+BEGIN;
+INSERT INTO t VALUES (9, 91, 0);
+UPDATE t SET u = 92 WHERE id = 9;
+COMMIT;
+SELECT id FROM t FORCE INDEX (u) WHERE u = 91;
+SELECT id FROM t FORCE INDEX (u) WHERE u = 92;
+
+# Two transactions insert the same UNIQUE value: the second to commit fails.
+BEGIN;
+INSERT INTO t VALUES (10, 100, 1);
+--connection other
+SET unique_checks = 0;
+BEGIN;
+INSERT INTO t VALUES (11, 100, 2);
+--connection default
+COMMIT;
+--connection other
+--error ER_ERROR_DURING_COMMIT
+COMMIT;
+SELECT id FROM t FORCE INDEX (u) WHERE u = 100;
+--connection default
+
+# Row 1030 of one statement repeats the UNIQUE value of row 5.
+DELETE FROM big;
+--replace_regex /entry '[0-9]*'/entry 'N'/
+--error ER_DUP_ENTRY
+INSERT INTO big WITH RECURSIVE r AS (SELECT 1 AS n UNION ALL SELECT n + 1 FROM r WHERE n < 1100) SELECT n, IF(n = 1030, 5, n) FROM r;
+SELECT COUNT(*) FROM big;

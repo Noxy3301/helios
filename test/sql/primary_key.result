@@ -1,0 +1,264 @@
+CREATE TABLE a (id INT PRIMARY KEY, v INT, UNIQUE KEY alias (id));
+CREATE TABLE b (x VARCHAR(5), y INT, z INT, v INT, PRIMARY KEY (x, y, z), UNIQUE KEY alias (x, y, z));
+INSERT INTO a VALUES (15, 5), (1, 1), (10, 4), (3, 2), (5, 3);
+INSERT INTO b VALUES ('b', 1, 1, 1), ('b', 1, 2, 2), ('b', 3, 1, 3), ('b', 6, 1, 4), ('ab', 1, 9, 5), ('c', 3, 1, 6);
+SET GLOBAL helios_read_path = 'row';
+SELECT * FROM a FORCE INDEX (alias) WHERE id = 5;
+id	v
+5	3
+SELECT * FROM a FORCE INDEX (alias) WHERE id = 4;
+id	v
+SELECT id FROM a FORCE INDEX (alias) WHERE id < 5 ORDER BY id;
+id
+1
+3
+SELECT id FROM a FORCE INDEX (alias) WHERE id <= 5 ORDER BY id;
+id
+1
+3
+5
+SELECT id FROM a FORCE INDEX (alias) WHERE id > 5 ORDER BY id;
+id
+10
+15
+SELECT id FROM a FORCE INDEX (alias) WHERE id >= 5 ORDER BY id;
+id
+5
+10
+15
+SELECT id FROM a FORCE INDEX (alias) WHERE id > 1 AND id < 10 ORDER BY id DESC;
+id
+5
+3
+SELECT id FROM a FORCE INDEX (alias) WHERE id IN (1, 4, 15) ORDER BY id;
+id
+1
+15
+SELECT MIN(id), MAX(id) FROM a FORCE INDEX (alias);
+MIN(id)	MAX(id)
+1	15
+SELECT * FROM b FORCE INDEX (alias) WHERE x = 'b' AND y = 1 AND z = 2;
+x	y	z	v
+b	1	2	2
+SELECT y, z FROM b FORCE INDEX (alias) WHERE x = 'b' ORDER BY y, z;
+y	z
+1	1
+1	2
+3	1
+6	1
+SELECT y, z FROM b FORCE INDEX (alias) WHERE x = 'b' AND y < 3 ORDER BY y, z;
+y	z
+1	1
+1	2
+SELECT y, z FROM b FORCE INDEX (alias) WHERE x = 'b' AND y > 1 AND y <= 6 ORDER BY y, z;
+y	z
+3	1
+6	1
+SELECT x, y FROM b FORCE INDEX (alias) WHERE x >= 'b' ORDER BY x, y, z;
+x	y
+b	1
+b	1
+b	3
+b	6
+c	3
+SELECT v FROM b FORCE INDEX (alias) WHERE (x, y, z) IN (('ab', 1, 9), ('b', 3, 1), ('c', 1, 1)) ORDER BY v;
+v
+3
+5
+SELECT * FROM a FORCE INDEX (PRIMARY) WHERE id = 5;
+id	v
+5	3
+SELECT * FROM a FORCE INDEX (PRIMARY) WHERE id = 4;
+id	v
+SELECT id FROM a FORCE INDEX (PRIMARY) WHERE id < 5 ORDER BY id;
+id
+1
+3
+SELECT id FROM a FORCE INDEX (PRIMARY) WHERE id <= 5 ORDER BY id;
+id
+1
+3
+5
+SELECT id FROM a FORCE INDEX (PRIMARY) WHERE id > 5 ORDER BY id;
+id
+10
+15
+SELECT id FROM a FORCE INDEX (PRIMARY) WHERE id >= 5 ORDER BY id;
+id
+5
+10
+15
+SELECT id FROM a FORCE INDEX (PRIMARY) WHERE id > 1 AND id < 10 ORDER BY id DESC;
+id
+5
+3
+SELECT id FROM a FORCE INDEX (PRIMARY) WHERE id IN (1, 4, 15) ORDER BY id;
+id
+1
+15
+SELECT MIN(id), MAX(id) FROM a FORCE INDEX (PRIMARY);
+MIN(id)	MAX(id)
+1	15
+SELECT * FROM b FORCE INDEX (PRIMARY) WHERE x = 'b' AND y = 1 AND z = 2;
+x	y	z	v
+b	1	2	2
+SELECT y, z FROM b FORCE INDEX (PRIMARY) WHERE x = 'b' ORDER BY y, z;
+y	z
+1	1
+1	2
+3	1
+6	1
+SELECT y, z FROM b FORCE INDEX (PRIMARY) WHERE x = 'b' AND y < 3 ORDER BY y, z;
+y	z
+1	1
+1	2
+SELECT y, z FROM b FORCE INDEX (PRIMARY) WHERE x = 'b' AND y > 1 AND y <= 6 ORDER BY y, z;
+y	z
+3	1
+6	1
+SELECT x, y FROM b FORCE INDEX (PRIMARY) WHERE x >= 'b' ORDER BY x, y, z;
+x	y
+b	1
+b	1
+b	3
+b	6
+c	3
+SELECT v FROM b FORCE INDEX (PRIMARY) WHERE (x, y, z) IN (('ab', 1, 9), ('b', 3, 1), ('c', 1, 1)) ORDER BY v;
+v
+3
+5
+SET GLOBAL helios_read_path = 'plan';
+SELECT * FROM a FORCE INDEX (alias) WHERE id = 5;
+id	v
+5	3
+SELECT * FROM a FORCE INDEX (alias) WHERE id = 4;
+id	v
+SELECT id FROM a FORCE INDEX (alias) WHERE id < 5 ORDER BY id;
+id
+1
+3
+SELECT id FROM a FORCE INDEX (alias) WHERE id <= 5 ORDER BY id;
+id
+1
+3
+5
+SELECT id FROM a FORCE INDEX (alias) WHERE id > 5 ORDER BY id;
+id
+10
+15
+SELECT id FROM a FORCE INDEX (alias) WHERE id >= 5 ORDER BY id;
+id
+5
+10
+15
+SELECT id FROM a FORCE INDEX (alias) WHERE id > 1 AND id < 10 ORDER BY id DESC;
+id
+5
+3
+SELECT id FROM a FORCE INDEX (alias) WHERE id IN (1, 4, 15) ORDER BY id;
+id
+1
+15
+SELECT MIN(id), MAX(id) FROM a FORCE INDEX (alias);
+MIN(id)	MAX(id)
+1	15
+SELECT * FROM b FORCE INDEX (alias) WHERE x = 'b' AND y = 1 AND z = 2;
+x	y	z	v
+b	1	2	2
+SELECT y, z FROM b FORCE INDEX (alias) WHERE x = 'b' ORDER BY y, z;
+y	z
+1	1
+1	2
+3	1
+6	1
+SELECT y, z FROM b FORCE INDEX (alias) WHERE x = 'b' AND y < 3 ORDER BY y, z;
+y	z
+1	1
+1	2
+SELECT y, z FROM b FORCE INDEX (alias) WHERE x = 'b' AND y > 1 AND y <= 6 ORDER BY y, z;
+y	z
+3	1
+6	1
+SELECT x, y FROM b FORCE INDEX (alias) WHERE x >= 'b' ORDER BY x, y, z;
+x	y
+b	1
+b	1
+b	3
+b	6
+c	3
+SELECT v FROM b FORCE INDEX (alias) WHERE (x, y, z) IN (('ab', 1, 9), ('b', 3, 1), ('c', 1, 1)) ORDER BY v;
+v
+3
+5
+SELECT * FROM a FORCE INDEX (PRIMARY) WHERE id = 5;
+id	v
+5	3
+SELECT * FROM a FORCE INDEX (PRIMARY) WHERE id = 4;
+id	v
+SELECT id FROM a FORCE INDEX (PRIMARY) WHERE id < 5 ORDER BY id;
+id
+1
+3
+SELECT id FROM a FORCE INDEX (PRIMARY) WHERE id <= 5 ORDER BY id;
+id
+1
+3
+5
+SELECT id FROM a FORCE INDEX (PRIMARY) WHERE id > 5 ORDER BY id;
+id
+10
+15
+SELECT id FROM a FORCE INDEX (PRIMARY) WHERE id >= 5 ORDER BY id;
+id
+5
+10
+15
+SELECT id FROM a FORCE INDEX (PRIMARY) WHERE id > 1 AND id < 10 ORDER BY id DESC;
+id
+5
+3
+SELECT id FROM a FORCE INDEX (PRIMARY) WHERE id IN (1, 4, 15) ORDER BY id;
+id
+1
+15
+SELECT MIN(id), MAX(id) FROM a FORCE INDEX (PRIMARY);
+MIN(id)	MAX(id)
+1	15
+SELECT * FROM b FORCE INDEX (PRIMARY) WHERE x = 'b' AND y = 1 AND z = 2;
+x	y	z	v
+b	1	2	2
+SELECT y, z FROM b FORCE INDEX (PRIMARY) WHERE x = 'b' ORDER BY y, z;
+y	z
+1	1
+1	2
+3	1
+6	1
+SELECT y, z FROM b FORCE INDEX (PRIMARY) WHERE x = 'b' AND y < 3 ORDER BY y, z;
+y	z
+1	1
+1	2
+SELECT y, z FROM b FORCE INDEX (PRIMARY) WHERE x = 'b' AND y > 1 AND y <= 6 ORDER BY y, z;
+y	z
+3	1
+6	1
+SELECT x, y FROM b FORCE INDEX (PRIMARY) WHERE x >= 'b' ORDER BY x, y, z;
+x	y
+b	1
+b	1
+b	3
+b	6
+c	3
+SELECT v FROM b FORCE INDEX (PRIMARY) WHERE (x, y, z) IN (('ab', 1, 9), ('b', 3, 1), ('c', 1, 1)) ORDER BY v;
+v
+3
+5
+UPDATE a SET id = 7 WHERE id = 1;
+DELETE a FROM a FORCE INDEX (alias) WHERE id = 3;
+SELECT * FROM a FORCE INDEX (alias) ORDER BY id;
+id	v
+5	3
+7	1
+10	4
+15	5
+SELECT * FROM a FORCE INDEX (alias) WHERE id IN (1, 3);
+id	v
