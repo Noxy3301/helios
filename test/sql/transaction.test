@@ -1,0 +1,82 @@
+# What a transaction sees of others, and which changes under it fail its commit.
+CREATE TABLE t (id INT PRIMARY KEY, a VARCHAR(5) NOT NULL, x DECIMAL(5,2) NOT NULL, y INT NOT NULL);
+--connect (other, 127.0.0.1, root, , transaction, 3307)
+--connection default
+
+# Uncommitted and rolled back rows are visible to their transaction only.
+BEGIN;
+INSERT INTO t VALUES (1, 'a', 1, 1);
+SELECT * FROM t;
+--connection other
+SELECT * FROM t;
+--connection default
+ROLLBACK;
+SELECT * FROM t;
+BEGIN;
+INSERT INTO t VALUES (1, 'a', 1, 1);
+COMMIT;
+--connection other
+SELECT * FROM t;
+
+let $i = 2;
+while ($i)
+{
+  --connection default
+  let $path = `SELECT ELT($i, 'plan', 'row')`;
+  eval SET GLOBAL helios_read_path = '$path';
+
+  # A change to a column the transaction did not read lets it commit.
+  BEGIN;
+  SELECT a, x FROM t WHERE id = 1;
+  --connection other
+  UPDATE t SET y = y + 1 WHERE id = 1;
+  --connection default
+  COMMIT;
+
+  # A change to a column it read does not, even to the same value.
+  let $k = 3;
+  while ($k)
+  {
+    BEGIN;
+    SELECT x FROM t WHERE id = 1;
+    let $change = `SELECT ELT($k, "UPDATE t SET x = x + 1 WHERE id = 1", "UPDATE t SET x = x, y = y + 1 WHERE id = 1", "REPLACE INTO t SELECT * FROM t")`;
+    --connection other
+    eval $change;
+    --connection default
+    --error ER_ERROR_DURING_COMMIT
+    COMMIT;
+    dec $k;
+  }
+
+  # Reading every column, or writing the row, covers every column.
+  BEGIN;
+  SELECT * FROM t WHERE id = 1;
+  --connection other
+  UPDATE t SET y = y + 1 WHERE id = 1;
+  --connection default
+  --error ER_ERROR_DURING_COMMIT
+  COMMIT;
+  BEGIN;
+  UPDATE t SET a = 'z' WHERE id = 1;
+  --connection other
+  UPDATE t SET y = y + 1 WHERE id = 1;
+  --connection default
+  --error ER_ERROR_DURING_COMMIT
+  COMMIT;
+  SELECT * FROM t;
+  dec $i;
+}
+
+# A transaction plan reads a UNIQUE index over the primary key from the primary
+# index, and a row inserted into the range it read fails the commit.
+CREATE TABLE p (a INT, b INT, v INT, PRIMARY KEY (a, b), UNIQUE KEY alias (a, b));
+INSERT INTO p VALUES (1, 3, 1), (1, 5, 2), (2, 1, 3);
+SET GLOBAL helios_read_path = 'plan';
+SET @_tx_plan = 'SI:p:alias:1';
+BEGIN;
+SELECT * FROM p FORCE INDEX (alias) WHERE a = 1 ORDER BY a, b;
+--connection other
+INSERT INTO p VALUES (1, 9, 4);
+--connection default
+--error ER_ERROR_DURING_COMMIT
+COMMIT;

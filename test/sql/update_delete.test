@@ -1,0 +1,36 @@
+# UPDATE and DELETE change the rows and index entries they match, and no others.
+CREATE TABLE t (a INT, b VARCHAR(5), n INT NOT NULL, s VARCHAR(10) NOT NULL, v INT, PRIMARY KEY (a, b), KEY n (n), KEY s (s));
+INSERT INTO t VALUES (1, 'x', 25, 'sales', 1), (1, 'y', 30, 'eng', 2), (2, 'x', 25, 'hr', 3), (2, 'y', 28, 'sales', NULL);
+UPDATE t SET v = 10 WHERE a = 1 AND b = 'x';
+UPDATE t SET v = NULL WHERE a = 1 AND b = 'y';
+UPDATE t SET v = 5 WHERE v IS NULL AND a = 2;
+SELECT * FROM t ORDER BY a, b;
+# Move entries onto a new value, onto a taken value, and in two indexes at once.
+UPDATE t SET n = n + 1 WHERE s = 'sales';
+UPDATE t SET n = 30 WHERE a = 2 AND b = 'x';
+UPDATE t SET n = 26, s = 'it' WHERE a = 1 AND b = 'y';
+SELECT * FROM t ORDER BY a, b;
+SELECT n, a, b FROM t FORCE INDEX (n) WHERE n > 0 ORDER BY n, a, b;
+SELECT s, a, b FROM t FORCE INDEX (s) WHERE s > '' ORDER BY s, a, b;
+DELETE FROM t WHERE a = 1 AND b = 'x';
+DELETE FROM t WHERE s = 'sales';
+SELECT * FROM t ORDER BY a, b;
+SELECT n FROM t FORCE INDEX (n) WHERE n > 0 ORDER BY n;
+UPDATE t SET v = 0;
+DELETE FROM t;
+SELECT COUNT(*) FROM t;
+
+# A table with no primary key keeps equal rows apart.
+CREATE TABLE h (id INT NOT NULL, v INT, KEY id (id));
+INSERT INTO h VALUES (1, 1), (1, 1), (2, 2), (3, 3);
+UPDATE h SET v = 9 WHERE id = 1 LIMIT 1;
+DELETE FROM h WHERE id = 2;
+SELECT * FROM h ORDER BY id, v;
+SELECT v FROM h FORCE INDEX (id) WHERE id = 1 ORDER BY v;
+
+# An index added later covers the rows from before and after it.
+CREATE TABLE i (id INT PRIMARY KEY, s VARCHAR(10) NOT NULL);
+INSERT INTO i VALUES (1, 'a'), (2, 'b');
+CREATE INDEX s ON i (s);
+INSERT INTO i VALUES (3, 'b');
+SELECT id FROM i FORCE INDEX (s) WHERE s = 'b' ORDER BY id;
