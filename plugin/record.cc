@@ -70,7 +70,14 @@ bool ha_helios::set_write_buffer(uchar *buf) {
       HeliosField::append_field(write_buffer_, "", 0);
     } else if (type == PaxType::kUntyped) {
       buffer.length(0);
-      const String *value = (*field)->val_str(&buffer, &reference);
+      const String *value = &buffer;
+      if ((*field)->type() == MYSQL_TYPE_FLOAT) {
+        // val_str rounds a FLOAT to six digits; this text keeps its value.
+        buffer.set_real((*field)->val_real(), DECIMAL_NOT_SPECIFIED,
+                        &my_charset_bin);
+      } else {
+        value = (*field)->val_str(&buffer, &reference);
+      }
       HeliosField::append_field(write_buffer_, value->ptr(), value->length());
     } else {
       // A typed column travels as its cell: an integer, or a DATE as
