@@ -1,0 +1,18 @@
+# Joins on the primary key and on a secondary index, on both read paths.
+CREATE TABLE stock (w INT, i INT NOT NULL, q INT, PRIMARY KEY (w, i), KEY i (i));
+CREATE TABLE orders (o INT PRIMARY KEY, i INT NOT NULL, KEY i (i));
+INSERT INTO stock VALUES (1, 5, 10), (1, 10, 20), (1, 15, 30), (2, 5, 40);
+INSERT INTO orders VALUES (100, 5), (101, 10), (102, 99), (103, 5);
+
+let $i = 2;
+while ($i)
+{
+  let $path = `SELECT ELT($i, 'plan', 'row')`;
+  eval SET GLOBAL helios_read_path = '$path';
+  SELECT o, s.i, q FROM orders STRAIGHT_JOIN stock s FORCE INDEX (PRIMARY) ON s.w = 1 AND s.i = orders.i ORDER BY o;
+  SELECT o, w, q FROM orders STRAIGHT_JOIN stock s FORCE INDEX (i) ON s.i = orders.i WHERE q < 25 ORDER BY o, w;
+  SELECT o, w FROM stock STRAIGHT_JOIN orders FORCE INDEX (i) ON orders.i = stock.i ORDER BY o, w;
+  SELECT o, w, q FROM orders LEFT JOIN stock s ON s.i = orders.i ORDER BY o, w;
+  SELECT o FROM orders WHERE i NOT IN (SELECT i FROM stock) ORDER BY o;
+  dec $i;
+}
