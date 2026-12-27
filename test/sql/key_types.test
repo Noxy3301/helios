@@ -1,0 +1,35 @@
+# Lookups and order on every key type, on the primary key and an index.
+SET time_zone = '+00:00';
+let $n = 13;
+while ($n)
+{
+  let $type = `SELECT ELT($n, 'TINYINT', 'TINYINT UNSIGNED', 'INT UNSIGNED', 'BIGINT UNSIGNED', 'MEDIUMINT', 'MEDIUMINT UNSIGNED', 'DECIMAL(5,2)', 'FLOAT', 'DOUBLE', 'YEAR', 'TIME(2)', "ENUM('z','m','a')", "SET('z','m','a')")`;
+  let $low = `SELECT ELT($n, "'-128'", "'0'", "'0'", "'0'", "'-8388608'", "'0'", "'-999.99'", "'-1.5e10'", "'-1.5e300'", "'1901'", "'-838:59:59'", "'z'", "'z'")`;
+  let $mid = `SELECT ELT($n, "'-1'", "'127'", "'2147483647'", "'9223372036854775807'", "'-1'", "'8388607'", "'-0.01'", "'-0.5'", "'-0.5'", "'1999'", "'-00:00:00.5'", "'m'", "'m'")`;
+  let $up = `SELECT ELT($n, "'1'", "'128'", "'2147483648'", "'9223372036854775808'", "'255'", "'8388608'", "'0.5'", "'0.25'", "'0.25'", "'2000'", "'00:00:00.5'", "'a'", "'z,m'")`;
+  eval CREATE TABLE t$n (k $type PRIMARY KEY, s $type NOT NULL, KEY s (s));
+  eval INSERT INTO t$n VALUES ($up, $low), ($low, $mid), ($mid, $up);
+  let $c = 2;
+  while ($c)
+  {
+    let $col = `SELECT ELT($c, 'k', 's')`;
+    let $from = `SELECT ELT($c, 'FORCE INDEX (PRIMARY)', 'FORCE INDEX (s)')`;
+    eval SELECT $col FROM t$n $from WHERE $col = $mid;
+    eval SELECT $col FROM t$n $from WHERE $col > $mid ORDER BY $col;
+    eval SELECT $col FROM t$n $from WHERE $col < $up ORDER BY $col DESC;
+    eval SELECT MIN($col + 0), MAX($col + 0) FROM t$n $from WHERE $col BETWEEN $low AND $up;
+    eval SELECT $col FROM t$n $from ORDER BY $col;
+    dec $c;
+  }
+  dec $n;
+}
+
+# A FLOAT keeps every bit, so a row read back still names its own keys.
+CREATE TABLE f (k FLOAT PRIMARY KEY, v FLOAT NOT NULL, w FLOAT(7,2) NOT NULL);
+INSERT INTO f VALUES (1000000, 0.1, 1.5), (1000001, 16777215, 12345.67), (-3.4028234e38, 1.17549435e-38, 0);
+CREATE UNIQUE INDEX v ON f (v);
+SELECT k + 0, v + 0, w + 0 FROM f ORDER BY k;
+UPDATE f SET v = v + 1 WHERE k = 1000001;
+SELECT k + 0 FROM f FORCE INDEX (v) WHERE v = 16777216;
+DELETE FROM f WHERE k = 1000001;
+SELECT k + 0, v + 0 FROM f ORDER BY k;
