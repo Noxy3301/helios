@@ -23,9 +23,7 @@ struct TABLE_SHARE;
 constexpr unsigned char kKeyMarkerNotNull = 0x00;
 constexpr unsigned char kKeyMarkerNull = 0x01;
 
-constexpr unsigned char kKeyTypeInt = 0x10;
 constexpr unsigned char kKeyTypeString = 0x20;
-constexpr unsigned char kKeyTypeDatetime = 0x30;
 constexpr unsigned char kKeyTypeOther = 0xF0;
 
 namespace key_pack {
@@ -34,15 +32,11 @@ namespace key_pack {
 // index entry is refused, since cutting it would merge distinct keys.
 constexpr std::size_t kMaxKeyLength = 255;
 
-std::string pack_int_key(const uchar *data, size_t len);
-std::string pack_datetime_key(const uchar *data, size_t len,
-                              enum_field_types mysql_type);
-
 /**
  * @brief The width of a key part packed as its payload alone.
  *
- * @details A NOT NULL integer, DATE, DATETIME or TIMESTAMP part has a width
- * the schema fixes, so it needs no null marker, type or length to sort and to
+ * @details A NOT NULL number, date, time, ENUM or SET part has a width the
+ * schema fixes, so it needs no null marker, type or length to sort and to
  * stay apart from the next part. Every other part keeps them.
  *
  * @param kp The key part.
@@ -67,7 +61,7 @@ std::string build_prefix_range_end(const std::string &prefix);
  *            the indexed characters.
  * @param s   The value, or its key image after the length prefix.
  * @param len Bytes at `s`.
- * @return The weight string; for ENUM and SET, the bytes at `s` unchanged.
+ * @return The weight string.
  */
 std::string string_weights(const KEY_PART_INFO &kp, const uchar *s, size_t len);
 

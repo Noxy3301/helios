@@ -55,8 +55,8 @@ bool thd_can_use_prefetch(THD *thd) {
   }
 }
 
-// Pack one integer DSL key part into the same bytes as a NOT NULL handler key
-// part of that width
+// Pack one integer DSL key part into the same bytes as a NOT NULL signed
+// handler key part of that width
 static std::string pack_plan_int_key_part(int64_t value, int size = 4) {
   uint64_t raw = 0;
   uint64_t sign_mask = 0;

@@ -38,15 +38,33 @@ size_t raw_part_width(const KEY_PART_INFO &kp) {
   switch (kp.field->real_type()) {
     case MYSQL_TYPE_TINY:
     case MYSQL_TYPE_SHORT:
+    case MYSQL_TYPE_INT24:
     case MYSQL_TYPE_LONG:
     case MYSQL_TYPE_LONGLONG:
+    case MYSQL_TYPE_FLOAT:
+    case MYSQL_TYPE_DOUBLE:
+    case MYSQL_TYPE_NEWDECIMAL:
+    case MYSQL_TYPE_YEAR:
     case MYSQL_TYPE_NEWDATE:
+    case MYSQL_TYPE_TIME2:
     case MYSQL_TYPE_DATETIME2:
     case MYSQL_TYPE_TIMESTAMP2:
+    case MYSQL_TYPE_ENUM:
+    case MYSQL_TYPE_SET:
       return kp.field->pack_length();
     default:
       return 0;
   }
+}
+
+/// The bytes of a part with a raw_part_width, which sort as its values do.
+static std::string sort_key(Field *field, const uchar *data) {
+  std::string key(field->pack_length(), '\0');
+  uchar *const row = field->field_ptr();
+  field->set_field_ptr(const_cast<uchar *>(data));
+  field->make_sort_key(pointer_cast<uchar *>(key.data()), key.size());
+  field->set_field_ptr(row);
+  return key;
 }
 
 void append_key_part(std::string &out, const KEY_PART_INFO &kp, bool is_null,
@@ -56,7 +74,6 @@ void append_key_part(std::string &out, const KEY_PART_INFO &kp, bool is_null,
     return;
   }
 
-  constexpr size_t kLengthFieldSize = 2;
   const size_t max_payload_length = std::numeric_limits<uint16_t>::max();
   size_t copy_length = std::min(payload.size(), max_payload_length);
 
@@ -68,21 +85,8 @@ void append_key_part(std::string &out, const KEY_PART_INFO &kp, bool is_null,
   out.reserve(out.size() + 5 + copy_length);
   out.push_back(
       static_cast<char>(is_null ? kKeyMarkerNull : kKeyMarkerNotNull));
-  switch (type) {
-  case HeliosFieldType::HELIOS_INT:
-    out.push_back(static_cast<char>(kKeyTypeInt));
-    break;
-  case HeliosFieldType::HELIOS_STRING:
-    out.push_back(static_cast<char>(kKeyTypeString));
-    break;
-  case HeliosFieldType::HELIOS_DATETIME:
-    out.push_back(static_cast<char>(kKeyTypeDatetime));
-    break;
-  case HeliosFieldType::HELIOS_OTHER:
-  default:
-    out.push_back(static_cast<char>(kKeyTypeOther));
-    break;
-  }
+  out.push_back(static_cast<char>(
+      type == HeliosFieldType::HELIOS_STRING ? kKeyTypeString : kKeyTypeOther));
 
   if (type == HeliosFieldType::HELIOS_STRING) {
     // STRING: the payload with each 00 escaped as 00 FF, then 00 00. A part
@@ -93,7 +97,7 @@ void append_key_part(std::string &out, const KEY_PART_INFO &kp, bool is_null,
     }
     out.append(2, '\0');
   } else {
-    // INT, DATETIME, OTHER: length first, then payload (fixed-length types)
+    // OTHER, which is BIT: length first, then payload
     uint16_t length_field = static_cast<uint16_t>(copy_length);
     out.push_back(static_cast<char>((length_field >> 8) & 0xFF));
     out.push_back(static_cast<char>(length_field & 0xFF));
@@ -131,54 +135,15 @@ std::string ha_helios::build_prefix_range_end(const std::string &prefix) {
 std::string ha_helios::pack_key_from_field(const KEY_PART_INFO &kp,
                                            Field *field) {
   const bool is_null = field->is_null();
-  enum_field_types mysql_type = field->type();
-  HeliosFieldType helios_type = convert_mysql_type_to_helios(mysql_type);
+  const HeliosFieldType helios_type =
+      convert_mysql_type_to_helios(field->type());
 
   std::string payload;
 
-  if (!is_null) {
+  if (key_pack::raw_part_width(kp) != 0) {
+    payload = key_pack::sort_key(field, field->field_ptr());
+  } else if (!is_null) {
     switch (helios_type) {
-    case HeliosFieldType::HELIOS_INT: {
-      int64_t value = field->val_int();
-      size_t field_len = field->pack_length();
-
-      uchar buf[8] = {0};
-      if (field_len == 1) {
-        buf[0] = static_cast<uchar>(value & 0xFF);
-      } else if (field_len == 2) {
-        buf[0] = static_cast<uchar>(value & 0xFF);
-        buf[1] = static_cast<uchar>((value >> 8) & 0xFF);
-      } else if (field_len == 4) {
-        buf[0] = static_cast<uchar>(value & 0xFF);
-        buf[1] = static_cast<uchar>((value >> 8) & 0xFF);
-        buf[2] = static_cast<uchar>((value >> 16) & 0xFF);
-        buf[3] = static_cast<uchar>((value >> 24) & 0xFF);
-      } else {
-        buf[0] = static_cast<uchar>(value & 0xFF);
-        buf[1] = static_cast<uchar>((value >> 8) & 0xFF);
-        buf[2] = static_cast<uchar>((value >> 16) & 0xFF);
-        buf[3] = static_cast<uchar>((value >> 24) & 0xFF);
-        buf[4] = static_cast<uchar>((value >> 32) & 0xFF);
-        buf[5] = static_cast<uchar>((value >> 40) & 0xFF);
-        buf[6] = static_cast<uchar>((value >> 48) & 0xFF);
-        buf[7] = static_cast<uchar>((value >> 56) & 0xFF);
-        field_len = 8;
-      }
-
-      payload = key_pack::pack_int_key(buf, field_len);
-      break;
-    }
-
-    case HeliosFieldType::HELIOS_DATETIME: {
-      size_t field_len = field->pack_length();
-      std::string raw(field_len, '\0');
-      field->get_key_image(reinterpret_cast<uchar *>(raw.data()), field_len,
-                           Field::itRAW);
-      payload = key_pack::pack_datetime_key(
-          reinterpret_cast<const uchar *>(raw.data()), field_len, mysql_type);
-      break;
-    }
-
     case HeliosFieldType::HELIOS_STRING: {
       String buffer;
       field->val_str(&buffer, &buffer);
@@ -413,83 +378,6 @@ std::string ha_helios::extract_key_from_mysql(const uchar *row_buffer) {
 namespace key_pack {
 
 /**
- * @brief Pack a 1, 2, 4 or 8 byte integer key part.
- *
- * @details Little-endian to big-endian with the sign bit flipped, so
- * lexicographic order matches signed integer order.
- */
-std::string pack_int_key(const uchar *data, size_t len) {
-  uint64_t value = 0;
-
-  if (len == 1) {
-    value = static_cast<uint8_t>(data[0]);
-  } else if (len == 2) {
-    value =
-        static_cast<uint16_t>(data[0]) | (static_cast<uint16_t>(data[1]) << 8);
-  } else if (len == 4) {
-    value = static_cast<uint32_t>(data[0]) |
-            (static_cast<uint32_t>(data[1]) << 8) |
-            (static_cast<uint32_t>(data[2]) << 16) |
-            (static_cast<uint32_t>(data[3]) << 24);
-  } else if (len == 8) {
-    value = static_cast<uint64_t>(data[0]) |
-            (static_cast<uint64_t>(data[1]) << 8) |
-            (static_cast<uint64_t>(data[2]) << 16) |
-            (static_cast<uint64_t>(data[3]) << 24) |
-            (static_cast<uint64_t>(data[4]) << 32) |
-            (static_cast<uint64_t>(data[5]) << 40) |
-            (static_cast<uint64_t>(data[6]) << 48) |
-            (static_cast<uint64_t>(data[7]) << 56);
-  } else {
-    // Unsupported length
-    return std::string();
-  }
-
-  // Flip sign bit for correct sorting
-  // This makes: negative numbers < 0 < positive numbers
-  if (len == 1) {
-    value ^= 0x80ULL;
-  } else if (len == 2) {
-    value ^= 0x8000ULL;
-  } else if (len == 4) {
-    value ^= 0x80000000ULL;
-  } else if (len == 8) {
-    value ^= 0x8000000000000000ULL;
-  }
-
-  // Convert to big-endian
-  char buf[8];
-  size_t output_len = len;
-  for (size_t i = 0; i < output_len; i++) {
-    buf[i] = static_cast<char>((value >> ((output_len - 1 - i) * 8)) & 0xFF);
-  }
-
-  return std::string(buf, output_len);
-}
-
-/**
- * @brief Pack a temporal key part.
- *
- * @details DATE and NEWDATE are 3 little-endian bytes and get reversed;
- * DATETIME2, TIMESTAMP2 and TIME2 are already big-endian sortable.
- */
-std::string pack_datetime_key(const uchar *data, size_t len,
-                              enum_field_types mysql_type) {
-  if (mysql_type == MYSQL_TYPE_DATE || mysql_type == MYSQL_TYPE_NEWDATE) {
-    char buf[3];
-    buf[0] = static_cast<char>(data[2]);
-    buf[1] = static_cast<char>(data[1]);
-    buf[2] = static_cast<char>(data[0]);
-    return std::string(buf, 3);
-  }
-  return std::string(reinterpret_cast<const char *>(data), len);
-}
-
-}  // namespace key_pack
-
-namespace key_pack {
-
-/**
  * @brief Convert a MySQL composite key into the sortable key format: the key
  * parts named by keypart_map, each packed by its type, concatenated.
  */
@@ -531,36 +419,21 @@ std::string pack_key(TABLE *table, uint key_index, const uchar *key,
       key_ptr = data_ptr;
     }
 
-    enum_field_types mysql_type = field->type();
-    HeliosFieldType helios_type = convert_mysql_type_to_helios(mysql_type);
+    const HeliosFieldType helios_type =
+        convert_mysql_type_to_helios(field->type());
 
     std::string payload;
-    switch (helios_type) {
-    case HeliosFieldType::HELIOS_INT:
-      payload = pack_int_key(data_ptr, data_len);
-      break;
-
-    case HeliosFieldType::HELIOS_DATETIME:
-      payload = pack_datetime_key(data_ptr, data_len, mysql_type);
-      break;
-
-    case HeliosFieldType::HELIOS_STRING:
+    if (raw_part_width(*kp) != 0) {
+      payload = sort_key(field, data_ptr);
+    } else if (helios_type == HeliosFieldType::HELIOS_STRING) {
       payload = string_weights(*kp, data_ptr, data_len);
-      break;
-
-    case HeliosFieldType::HELIOS_OTHER:
-    default:
+    } else {
       payload.assign(reinterpret_cast<const char *>(data_ptr), data_len);
-      break;
     }
 
     append_key_part(result, *kp, false, helios_type, payload);
 
-    if (kp->key_part_flag & HA_VAR_LENGTH_PART) {
-      key_ptr += kp->length;
-    } else {
-      key_ptr += kp->length;
-    }
+    key_ptr += kp->length;
   }
 
   return result;
@@ -569,11 +442,6 @@ std::string pack_key(TABLE *table, uint key_index, const uchar *key,
 std::string string_weights(const KEY_PART_INFO &kp, const uchar *s,
                            size_t len) {
   const Field *field = kp.field;
-  if (field->real_type() == MYSQL_TYPE_ENUM ||
-      field->real_type() == MYSQL_TYPE_SET) {
-    return std::string(pointer_cast<const char *>(s), len);
-  }
-
   const CHARSET_INFO *cs = field->charset();
   const uint nchars = kp.length / cs->mbmaxlen;
   len = std::min(len, my_charpos(cs, s, s + len, nchars));
