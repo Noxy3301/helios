@@ -13,7 +13,6 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdlib>
-#include <filesystem>
 #include <future>
 #include <mutex>
 #include <string>
@@ -21,10 +20,12 @@
 #include <vector>
 
 #include "helios/database.h"
+#include "temp_dir.h"
 #include "util/epoch_framework.h"
 #include "wal/log_record.h"
 #include "wal/logger.h"
 #include "wal/wal.h"
+#include "wal_helper.h"
 
 namespace {
 
@@ -37,28 +38,17 @@ using helios::storage::wal::WalIo;
 
 constexpr auto kTestTimeout = std::chrono::seconds(5);
 
-// Exercises the logger without constructing a Database: the WAL and the
-// durable epoch are the units under test here, and a Database would
-// drag in the epoch framework.
 class LoggerDurabilityTest : public ::testing::Test {
  protected:
-  void SetUp() override {
-    std::string pattern =
-        (std::filesystem::temp_directory_path() / "helios_walger_XXXXXX")
-            .string();
-    std::vector<char> buffer(pattern.begin(), pattern.end());
-    buffer.push_back('\0');
-    ASSERT_NE(::mkdtemp(buffer.data()), nullptr);
-    root_ = buffer.data();
-    config_.work_dir = root_ + "/logs";
-    // Every fixture writes out two segments before its first group; these logs
-    // hold a handful of frames.
-    config_.wal_segment_bytes = 1ull << 20;
-  }
+  TestHelper::TempDir dir_;
+  helios::storage::Config config_ = dir_.config();
 
-  void TearDown() override {
-    std::error_code ec;
-    std::filesystem::remove_all(root_, ec);
+  static std::future<Logger::WaitResult> wait_async(Logger &logger,
+                                                    EpochNumber epoch) {
+    return std::async(std::launch::async, [&logger, epoch] {
+      return logger.WaitUntilDurable(
+          epoch, std::chrono::steady_clock::now() + kTestTimeout);
+    });
   }
 
   static PackedLogRecord MakePrimaryRecord(const std::string &key,
@@ -73,9 +63,6 @@ class LoggerDurabilityTest : public ::testing::Test {
     msgpack::pack(packed, record);
     return packed;
   }
-
-  std::string root_;
-  helios::storage::Config config_;
 };
 
 TEST_F(LoggerDurabilityTest, AlreadyDurableReturnsImmediately) {
@@ -181,18 +168,9 @@ TEST_F(LoggerDurabilityTest, WaitersWakeAtEpochGranularity) {
   logger.Enqueue(MakePrimaryRecord("alice", 5));
   logger.Enqueue(MakePrimaryRecord("bob", 7));
 
-  // A waiter on another thread takes a deadline: an unbounded one would turn
-  // a failed assertion below into a test that never ends, because the
-  // future's destructor joins it.
-  auto spawn_waiter = [&logger](EpochNumber epoch) {
-    return std::async(std::launch::async, [&logger, epoch] {
-      return logger.WaitUntilDurable(
-          epoch, std::chrono::steady_clock::now() + kTestTimeout);
-    });
-  };
-  auto first = spawn_waiter(5);
-  auto second = spawn_waiter(5);
-  auto later = spawn_waiter(7);
+  auto first = wait_async(logger, 5);
+  auto second = wait_async(logger, 5);
+  auto later = wait_async(logger, 7);
 
   logger.RequestFlush(5);
   ASSERT_EQ(first.wait_for(kTestTimeout), std::future_status::ready);
@@ -287,11 +265,6 @@ TEST_F(LoggerDurabilityTest, SyncReportFollowsTheFdatasync) {
   logger.Stop();
 }
 
-// With the fail-stop armed, a write failure ends the process by abort: under
-// Async nobody waits on the durable epoch, and a process that carried on would
-// keep reporting commits that exist only in memory. The rest of this file
-// constructs loggers without arming: there an I/O failure surfaces as
-// WaitResult::kFailed instead of ending the process.
 TEST_F(LoggerDurabilityTest, ArmedFailStopEndsTheProcessOnFdatasyncFailure) {
   ::testing::FLAGS_gtest_death_test_style = "threadsafe";
 
@@ -339,15 +312,12 @@ TEST_F(LoggerDurabilityTest, RecordsAboveTheTargetAreCarriedForward) {
   helios::storage::wal::Wal wal(config_.work_dir,
                                 helios::storage::wal::WalIo::Posix(),
                                 config_.wal_segment_bytes);
-  LogRecords records;
-  const auto scan = wal.Scan(0, [&records](const LogRecords &batch) {
-    records.insert(records.end(), batch.begin(), batch.end());
-  });
+  const auto scan = TestHelper::scan_records(wal);
   ASSERT_EQ(scan.status, helios::storage::wal::WalScanResult::Status::kOk);
   EXPECT_EQ(scan.last_epoch, 9u);
-  ASSERT_EQ(records.size(), 2u);
-  EXPECT_EQ(records[0].epoch, 4u);
-  EXPECT_EQ(records[1].epoch, 9u);
+  ASSERT_EQ(scan.records.size(), 2u);
+  EXPECT_EQ(scan.records[0].epoch, 4u);
+  EXPECT_EQ(scan.records[1].epoch, 9u);
 }
 
 TEST_F(LoggerDurabilityTest, StopWakesEveryWaiter) {
@@ -355,16 +325,8 @@ TEST_F(LoggerDurabilityTest, StopWakesEveryWaiter) {
   ASSERT_EQ(logger.Recover().status, Logger::RecoveryStatus::kOk);
   logger.Start();
 
-  auto first = std::async(std::launch::async, [&logger] {
-    return logger.WaitUntilDurable(
-        11, std::chrono::steady_clock::now() + kTestTimeout);
-  });
-  auto second = std::async(std::launch::async, [&logger] {
-    return logger.WaitUntilDurable(
-        12, std::chrono::steady_clock::now() + kTestTimeout);
-  });
-  // Both are inside the wait, rather than merely started, when the stop
-  // arrives: neither epoch is durable, so neither may be ready.
+  auto first = wait_async(logger, 11);
+  auto second = wait_async(logger, 12);
   ASSERT_EQ(first.wait_for(std::chrono::milliseconds(50)),
             std::future_status::timeout);
   ASSERT_EQ(second.wait_for(std::chrono::milliseconds(50)),
@@ -390,10 +352,7 @@ TEST_F(LoggerDurabilityTest,
   logger.Start();
 
   logger.Enqueue(MakePrimaryRecord("alice", 3));
-  auto waiting = std::async(std::launch::async, [&logger] {
-    return logger.WaitUntilDurable(
-        3, std::chrono::steady_clock::now() + kTestTimeout);
-  });
+  auto waiting = wait_async(logger, 3);
   ASSERT_EQ(waiting.wait_for(std::chrono::milliseconds(50)),
             std::future_status::timeout);
 

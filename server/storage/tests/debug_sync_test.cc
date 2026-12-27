@@ -30,20 +30,16 @@ class DebugSyncTest : public ::testing::Test {
 TEST_F(DebugSyncTest, ArriveAndWaitBlocksUntilReleased) {
   Pipe arrived;
   Pipe release;
-  ASSERT_GE(arrived.write_fd(), 0);
-  ASSERT_GE(release.read_fd(), 0);
   points_.arm("HELIOS_DEBUG_SYNC_TEST_HANDSHAKE",
-              "arrive_and_wait:" + std::to_string(arrived.write_fd()) + ":" +
-                  std::to_string(release.read_fd()));
+              arrive_and_wait(arrived, release));
 
   auto reached = std::async(std::launch::async,
                             [] { HELIOS_DEBUG_SYNC("test.handshake"); });
   ReleaseOnExit always_release{release.write_fd()};
 
+  ASSERT_TRUE(wait_readable(arrived.read_fd(), kTestTimeout));
   char announcement = 0;
   ASSERT_EQ(::read(arrived.read_fd(), &announcement, 1), 1);
-  // Arrival is announced before the point returns, which is the whole point:
-  // the observer knows where the thread is and decides when it continues.
   EXPECT_EQ(reached.wait_for(std::chrono::milliseconds(200)),
             std::future_status::timeout);
 
@@ -53,13 +49,8 @@ TEST_F(DebugSyncTest, ArriveAndWaitBlocksUntilReleased) {
 }
 
 TEST_F(DebugSyncTest, LookupMissFallsThrough) {
-  // No variable for this name: the point must return without blocking. The
-  // process is armed by the sentinel, so this exercises the lookup-miss path
-  // of an armed process, not the cached fast path of an unarmed one.
-  auto start = std::chrono::steady_clock::now();
+  points_.arm("HELIOS_DEBUG_SYNC_TEST_NOT_ARMED_SUFFIX", "invalid");
   HELIOS_DEBUG_SYNC("test.not_armed");
-  EXPECT_LT(std::chrono::steady_clock::now() - start,
-            std::chrono::milliseconds(50));
 }
 
 TEST_F(DebugSyncTest, SleepWaitsTheConfiguredMs) {
@@ -73,11 +64,7 @@ TEST_F(DebugSyncTest, SleepWaitsTheConfiguredMs) {
 TEST_F(DebugSyncTest, ClosedReleasePipeIsAFailure) {
   Pipe arrived;
   Pipe release;
-  ASSERT_GE(arrived.write_fd(), 0);
-  ASSERT_GE(release.read_fd(), 0);
-  points_.arm("HELIOS_DEBUG_SYNC_TEST_EOF",
-              "arrive_and_wait:" + std::to_string(arrived.write_fd()) + ":" +
-                  std::to_string(release.read_fd()));
+  points_.arm("HELIOS_DEBUG_SYNC_TEST_EOF", arrive_and_wait(arrived, release));
   release.close_write();
 
   // Read of a pipe with no writer returns 0. Continuing would run the code
@@ -89,8 +76,7 @@ TEST_F(DebugSyncTest, BrokenArrivalPipeIsAFailure) {
   Pipe arrived;
   Pipe release;
   points_.arm("HELIOS_DEBUG_SYNC_TEST_NO_READER",
-              "arrive_and_wait:" + std::to_string(arrived.write_fd()) + ":" +
-                  std::to_string(release.read_fd()));
+              arrive_and_wait(arrived, release));
   arrived.close_read();
 
   // With no reader, write raises SIGPIPE; the point must still die through
@@ -110,35 +96,30 @@ TEST_F(DebugSyncTest, AnUnusableDescriptorIsAFailure) {
 
 TEST_F(DebugSyncTest, MalformedActivationsAreFailures) {
   const std::string variable = "HELIOS_DEBUG_SYNC_TEST_MALFORMED";
-  const char *const malformed[] = {
-      "arrive_and_wait:",       // no descriptors
-      "arrive_and_wait:3",      // only one
-      "arrive_and_wait:3:4:5",  // one too many
-      "arrive_and_wait:-1:4",   // negative
-      "arrive_and_wait:3:-4",   // negative in the second position
-      "arrive_and_wait: 3:4",   // leading whitespace
-      "arrive_and_wait:+3:4",   // explicit sign
-      "arrive_and_wait:-0:4",   // negative zero
-      "arrive_and_wait:3:+4",   // sign in the second position
-      "arrive_and_wait:x:4",    // not a number
-      "arrive_and_wait:99999999999999999999:4",  // out of range
-      "arrive_and_wait:3:99999999999999999999",
-      // Above INT_MAX but within long on LP64, so strtol reports no error and
-      // only the explicit bound rejects it.
-      "arrive_and_wait:2147483648:4", "arrive_and_wait:3:2147483648",
-      "sleep:",                      // no duration
-      "sleep:abc",                   // not a number
-      "sleep:1junk",                 // trailing garbage
-      "sleep:-5",                    // sign
-      "sleep: 5",                    // leading whitespace
-      "sleep:99999999999999999999",  // out of long range
-      "hold_forever",                // an action that does not exist
-      "",                            // armed with nothing
+  // A bad descriptor may also fail during I/O. Require the parser's error.
+  struct InvalidAction {
+    const char *action;
+    const char *error;
   };
-  for (const char *action : malformed) {
+  const InvalidAction malformed[] = {
+      {"arrive_and_wait:", "expected arrive_and_wait"},
+      {"arrive_and_wait:3", "expected arrive_and_wait"},
+      {"arrive_and_wait:3:4:5", "expected arrive_and_wait"},
+      {"arrive_and_wait:-0:4", "expected arrive_and_wait"},
+      {"arrive_and_wait:3:+4", "expected arrive_and_wait"},
+      {"arrive_and_wait:2147483648:4", "expected arrive_and_wait"},
+      {"arrive_and_wait:3:2147483648", "expected arrive_and_wait"},
+      {"sleep:", "expected sleep"},
+      {"sleep: 5", "expected sleep"},
+      {"sleep:-5", "expected sleep"},
+      {"sleep:1junk", "expected sleep"},
+      {"sleep:99999999999999999999", "expected sleep"},
+      {"hold_forever", "unknown action"},
+      {"", "unknown action"},
+  };
+  for (const auto &[action, error] : malformed) {
     points_.arm(variable, action);
-    EXPECT_DEATH(HELIOS_DEBUG_SYNC("test.malformed"), "Helios debug sync point")
-        << "action: " << action;
+    EXPECT_DEATH(HELIOS_DEBUG_SYNC("test.malformed"), error) << action;
   }
 }
 

@@ -7,12 +7,11 @@
 #ifndef HELIOS_STORAGE_TESTS_DB_HELPER_H
 #define HELIOS_STORAGE_TESTS_DB_HELPER_H
 
-#include <cstring>
+#include <memory>
 #include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
-#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -21,6 +20,8 @@
 #include "helios/read.h"
 
 #include "gtest/gtest.h"
+#include "row_format.h"
+#include "temp_dir.h"
 
 // Drives the read and commit API the way the query layer does: observe, then
 // submit the observations as the read set along with the writes. Every call
@@ -105,16 +106,7 @@ inline bool Feed(helios::storage::silo::Transaction &tx,
 // complete row format through CommitRows/WriteRow/ReadRow instead.
 inline std::string Row(std::string_view value) {
   std::string row("\1\1\0", 3);
-  if (value.empty()) {
-    row.push_back(static_cast<char>(0xff));
-    return row;
-  }
-  size_t width = 0;
-  for (size_t n = value.size(); n != 0; n >>= 8) ++width;
-  row.push_back(static_cast<char>(width));
-  for (size_t i = 0; i < width; ++i)
-    row.push_back(static_cast<char>((value.size() >> (i * 8)) & 0xff));
-  row.append(value);
+  pack_field(row, value);
   return row;
 }
 
@@ -141,22 +133,22 @@ inline bool CreateTable(helios::storage::Database &db, std::string_view name,
   return installed;
 }
 
-// The host bytes of a scalar, as a test row payload.
-template <typename T>
-std::string Pack(const T &value) {
-  static_assert(std::is_trivially_copyable<T>::value,
-                "Helios stores trivially copyable types");
-  std::string buf(sizeof(T), '\0');
-  std::memcpy(buf.data(), &value, sizeof(T));
-  return buf;
-}
+class UsersTest : public ::testing::Test {
+ protected:
+  TempDir dir_;
+  helios::storage::Config config_ = dir_.config();
+  std::unique_ptr<helios::storage::Database> db_;
 
-template <typename T>
-T Unpack(const std::string &value) {
-  T buf{};
-  std::memcpy(&buf, value.data(), sizeof(T));
-  return buf;
-}
+  void SetUp() override {
+    restart();
+    ASSERT_TRUE(CreateTable(*db_, "users"));
+  }
+
+  void restart() {
+    db_.reset();
+    db_ = std::make_unique<helios::storage::Database>(config_);
+  }
+};
 
 inline bool CommitRows(helios::storage::Database &db,
                        const std::vector<PointRead> &reads,
@@ -208,12 +200,6 @@ inline bool Write(helios::storage::Database &db, const std::string &table,
   return CommitWrites(db, {{table, key, value}});
 }
 
-template <typename T>
-bool Write(helios::storage::Database &db, const std::string &table,
-           const std::string &key, const T &value) {
-  return Write(db, table, key, Pack<T>(value));
-}
-
 inline bool Delete(helios::storage::Database &db, const std::string &table,
                    const std::string &key) {
   return CommitWrites(db, {{table, key, "", helios::storage::RowOp::kDelete}});
@@ -234,14 +220,6 @@ inline std::optional<std::string> Read(helios::storage::Database &db,
   auto row = ReadRow(db, table, key);
   if (!row) return std::nullopt;
   return RowPayload(*row);
-}
-
-template <typename T>
-std::optional<T> Read(helios::storage::Database &db, const std::string &table,
-                      const std::string &key) {
-  auto value = Read(db, table, key);
-  if (!value.has_value() || value->size() < sizeof(T)) return std::nullopt;
-  return Unpack<T>(*value);
 }
 
 // Rows a primary-index range scan returned, in scan order.

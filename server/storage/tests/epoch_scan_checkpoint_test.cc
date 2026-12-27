@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <functional>
@@ -57,43 +58,41 @@ class EpochScanCheckpointTest : public ::testing::Test {
  protected:
   static void SetUpTestSuite() { keep_sync_facility_armed(); }
 
-  void SetUp() override {
-    std::string pattern =
-        (std::filesystem::temp_directory_path() / "helios_ckpt_XXXXXX")
-            .string();
-    std::vector<char> buffer(pattern.begin(), pattern.end());
-    buffer.push_back('\0');
-    ASSERT_NE(::mkdtemp(buffer.data()), nullptr);
-    root_ = buffer.data();
-    work_dir_ = root_ + "/logs";
+  TestHelper::TempDir dir_;
+  helios::storage::Config config_ = dir_.config();
+  ArmedSyncPoints points_;
+
+  void SetUp() override { config_.epoch_duration_ms = 10; }
+
+  static void write_chunks(helios::storage::Database &db,
+                           const std::string &table, const std::string &value,
+                           size_t rows, bool indexed) {
+    ASSERT_TRUE(TestHelper::CreateTable(db, table, value.size()));
+    if (indexed) {
+      ASSERT_TRUE(db.CreateSecondaryIndex(
+          table, kIndex, helios::storage::IndexConstraint::kNone));
+    }
+    for (size_t i = 0; i < rows; i += 16) {
+      std::vector<TestHelper::RowWrite> writes;
+      std::vector<TestHelper::IndexOp> ops;
+      for (size_t j = i; j < std::min(i + 16, rows); ++j) {
+        const std::string key = "key" + std::to_string(j);
+        writes.push_back({table, key, value});
+        if (indexed) {
+          ops.push_back({table, kIndex, "s" + std::to_string(j), key});
+        }
+      }
+      ASSERT_TRUE(TestHelper::CommitWrites(db, writes, ops));
+    }
   }
 
-  void TearDown() override {
-    std::error_code ec;
-    std::filesystem::remove_all(root_, ec);
-  }
-
-  helios::storage::Config MakeConfig() const {
-    helios::storage::Config config;
-    config.epoch_duration_ms = 10;
-    config.work_dir = work_dir_;
-    config.wal_segment_bytes = 1ull << 20;
-    return config;
-  }
-
-  static bool CommitWrite(helios::storage::Database &db, const std::string &key,
-                          const std::string &value) {
-    std::string commit_reason;
-    return TestHelper::CommitRows(
-        db, {}, {{kTable, key, TestHelper::Row(value)}}, {}, {}, commit_reason);
-  }
-
-  static bool CommitDelete(helios::storage::Database &db,
-                           const std::string &key) {
-    std::string commit_reason;
-    return TestHelper::CommitRows(
-        db, {}, {{kTable, key, "", helios::storage::RowOp::kDelete}}, {}, {},
-        commit_reason);
+  // Later copies and retries must pass without another release byte.
+  static void release_later_copies(const Pipe &arrived) {
+    const bool reached = wait_readable(arrived.read_fd(), kTestTimeout);
+    ASSERT_EQ(::unsetenv("HELIOS_DEBUG_SYNC_CHECKPOINT_BEFORE_ROW_COPY"), 0);
+    ASSERT_TRUE(reached);
+    char announcement = 0;
+    ASSERT_EQ(::read(arrived.read_fd(), &announcement, 1), 1);
   }
 
   static bool CommitIndexedWrite(helios::storage::Database &db,
@@ -106,29 +105,12 @@ class EpochScanCheckpointTest : public ::testing::Test {
         {{kTable, kIndex, secondary_key, key}}, {}, commit_reason);
   }
 
-  static helios::storage::ReadResult Read(helios::storage::Database &db,
-                                          const std::string &key) {
-    auto result = db.Read(kTable, key);
-    db.ReleaseThreadEpoch();
-    if (result.found) result.value = TestHelper::RowPayload(result.value);
-    return result;
-  }
-
-  // Every key's value, in key order, as the database currently holds it.
-  static std::vector<std::string> ReadAliceBobCarol(
-      helios::storage::Database &db) {
-    std::vector<std::string> rows;
-    for (const char *key : {"alice", "bob", "carol"}) {
-      const auto row = Read(db, key);
-      rows.emplace_back(std::string(key) + "=" + (row.found ? row.value : ""));
-    }
-    return rows;
-  }
-
   // Every secondary-index hit, as `secondary_key/primary_key=value`.
-  static std::vector<std::string> ReadIndex(helios::storage::Database &db) {
-    auto result = db.ScanIndex(kTable, kIndex, "", "\xff", 0, false);
+  static std::vector<std::string> ReadIndex(helios::storage::Database &db,
+                                            const char *index = kIndex) {
+    auto result = db.ScanIndex(kTable, index, "", "\xff", 0, false);
     db.ReleaseThreadEpoch();
+    EXPECT_TRUE(result.ok);
     std::vector<std::string> hits;
     for (const auto &row : result.rows) {
       hits.emplace_back(row.secondary_key + "/" + row.primary_key + "=" +
@@ -138,7 +120,7 @@ class EpochScanCheckpointTest : public ::testing::Test {
     return hits;
   }
 
-  // One record of the published checkpoint, copied out of its chunk.
+  // Chunk views expire when the callback returns.
   struct Entry {
     uint32_t index_id;
     std::string key;
@@ -148,15 +130,16 @@ class EpochScanCheckpointTest : public ::testing::Test {
 
   Chunks CheckpointRecords() const {
     Chunks chunks;
-    const auto checkpoint = EpochScanCheckpoint::Load(work_dir_);
+    const auto checkpoint = EpochScanCheckpoint::Load(config_.work_dir);
     EXPECT_EQ(checkpoint.status, EpochScanCheckpoint::LoadResult::Status::kOk);
     std::string detail;
     std::vector<EpochScanCheckpoint::Run> runs;
-    EXPECT_TRUE(EpochScanCheckpoint::plan_chunks(work_dir_, runs, &detail))
+    EXPECT_TRUE(
+        EpochScanCheckpoint::plan_chunks(config_.work_dir, runs, &detail))
         << detail;
     for (const auto &run : runs) {
       EXPECT_TRUE(EpochScanCheckpoint::apply_run(
-          work_dir_, run,
+          config_.work_dir, run,
           [&chunks](const CheckpointChunk &chunk) {
             auto &copy = chunks.emplace_back();
             for (const auto &entry : chunk.entries) {
@@ -175,8 +158,9 @@ class EpochScanCheckpointTest : public ::testing::Test {
                                                     const std::string &key) {
     for (const auto &chunk : chunks) {
       for (const auto &entry : chunk) {
-        if (entry.index_id == 0 && entry.key == key)
+        if (entry.index_id == 0 && entry.key == key) {
           return TestHelper::RowPayload(entry.value);
+        }
       }
     }
     return std::nullopt;
@@ -188,15 +172,16 @@ class EpochScanCheckpointTest : public ::testing::Test {
     std::vector<std::string> primary_keys;
     for (const auto &chunk : chunks) {
       for (const auto &entry : chunk) {
-        if (entry.index_id != 0 && entry.key == key)
+        if (entry.index_id != 0 && entry.key == key) {
           primary_keys.push_back(entry.value);
+        }
       }
     }
     return primary_keys;
   }
 
   std::string checkpoint_path() const {
-    return (std::filesystem::path(work_dir_) /
+    return (std::filesystem::path(config_.work_dir) /
             EpochScanCheckpoint::CheckpointFileName())
         .string();
   }
@@ -215,22 +200,16 @@ class EpochScanCheckpointTest : public ::testing::Test {
   }
 
   std::string working_path() const {
-    return (std::filesystem::path(work_dir_) /
+    return (std::filesystem::path(config_.work_dir) /
             EpochScanCheckpoint::WorkingFileName())
         .string();
   }
-
-  std::string root_;
-  std::string work_dir_;
-  helios::storage::EpochNumber last_epoch_ = 0;
-  ArmedSyncPoints points_;
 };
 
 TEST_F(EpochScanCheckpointTest, ACheckpointHoldsWhatTheScanFound) {
   {
-    auto config = MakeConfig();
-    helios::storage::Database db(config);
-    TestHelper::CreateTable(db, kTable);
+    helios::storage::Database db(config_);
+    ASSERT_TRUE(TestHelper::CreateTable(db, kTable));
     ASSERT_TRUE(db.CreateSecondaryIndex(
         kTable, kIndex, helios::storage::IndexConstraint::kNone));
     ASSERT_TRUE(CommitIndexedWrite(db, "alice", "one", "s"));
@@ -238,7 +217,7 @@ TEST_F(EpochScanCheckpointTest, ACheckpointHoldsWhatTheScanFound) {
     ASSERT_TRUE(db.WriteCheckpoint());
   }
 
-  auto checkpoint = EpochScanCheckpoint::Load(work_dir_);
+  auto checkpoint = EpochScanCheckpoint::Load(config_.work_dir);
   ASSERT_EQ(checkpoint.status, EpochScanCheckpoint::LoadResult::Status::kOk);
   const auto records = CheckpointRecords();
   EXPECT_EQ(RowInCheckpoint(records, "alice"), "one");
@@ -248,18 +227,16 @@ TEST_F(EpochScanCheckpointTest, ACheckpointHoldsWhatTheScanFound) {
   EXPECT_EQ(primary_keys, (std::vector<std::string>{"alice", "bob"}));
   EXPECT_NE(checkpoint.start_epoch, 0u);
   EXPECT_GE(checkpoint.end_epoch, checkpoint.start_epoch);
-  // The working file is renamed rather than left behind.
   EXPECT_FALSE(std::filesystem::exists(working_path()));
 }
 
 TEST_F(EpochScanCheckpointTest, ADeletedRowLeavesNoEntry) {
   {
-    auto config = MakeConfig();
-    helios::storage::Database db(config);
-    TestHelper::CreateTable(db, kTable);
-    ASSERT_TRUE(CommitWrite(db, "alice", "one"));
-    ASSERT_TRUE(CommitWrite(db, "bob", "two"));
-    ASSERT_TRUE(CommitDelete(db, "alice"));
+    helios::storage::Database db(config_);
+    ASSERT_TRUE(TestHelper::CreateTable(db, kTable));
+    ASSERT_TRUE(TestHelper::Write(db, kTable, "alice", "one"));
+    ASSERT_TRUE(TestHelper::Write(db, kTable, "bob", "two"));
+    ASSERT_TRUE(TestHelper::Delete(db, kTable, "alice"));
     ASSERT_TRUE(db.WriteCheckpoint());
   }
 
@@ -269,57 +246,44 @@ TEST_F(EpochScanCheckpointTest, ADeletedRowLeavesNoEntry) {
 }
 
 TEST_F(EpochScanCheckpointTest, AnAbsentCheckpointIsNotAFailure) {
-  auto checkpoint = EpochScanCheckpoint::Load(work_dir_ + "/nowhere");
+  auto checkpoint = EpochScanCheckpoint::Load(config_.work_dir + "/nowhere");
   EXPECT_EQ(checkpoint.status,
             EpochScanCheckpoint::LoadResult::Status::kAbsent);
 }
 
 TEST_F(EpochScanCheckpointTest, ADamagedCheckpointIsRefused) {
   {
-    auto config = MakeConfig();
-    helios::storage::Database db(config);
-    TestHelper::CreateTable(db, kTable);
-    ASSERT_TRUE(CommitWrite(db, "alice", "one"));
+    helios::storage::Database db(config_);
+    ASSERT_TRUE(TestHelper::CreateTable(db, kTable));
+    ASSERT_TRUE(TestHelper::Write(db, kTable, "alice", "one"));
     ASSERT_TRUE(db.WriteCheckpoint());
   }
 
-  // One byte of the first chunk's payload: the header still holds, and the
-  // chunk's own checksum does not.
+  // Damage only the first chunk, leaving the header intact.
   FlipByte(EpochScanCheckpoint::kHeaderSize + 8);
-  EXPECT_EQ(EpochScanCheckpoint::Load(work_dir_).status,
+  EXPECT_EQ(EpochScanCheckpoint::Load(config_.work_dir).status,
             EpochScanCheckpoint::LoadResult::Status::kOk);
   std::string detail;
   std::vector<EpochScanCheckpoint::Run> runs;
-  ASSERT_TRUE(EpochScanCheckpoint::plan_chunks(work_dir_, runs, &detail));
+  ASSERT_TRUE(
+      EpochScanCheckpoint::plan_chunks(config_.work_dir, runs, &detail));
   ASSERT_EQ(runs.size(), 1u);
   EXPECT_FALSE(EpochScanCheckpoint::apply_run(
-      work_dir_, runs[0], [](const CheckpointChunk &) {}, &detail));
+      config_.work_dir, runs[0], [](const CheckpointChunk &) {}, &detail));
   EXPECT_NE(detail.find("checksum"), std::string::npos) << detail;
 
   // One byte of the header, which its own checksum covers.
   FlipByte(6);
-  EXPECT_EQ(EpochScanCheckpoint::Load(work_dir_).status,
+  EXPECT_EQ(EpochScanCheckpoint::Load(config_.work_dir).status,
             EpochScanCheckpoint::LoadResult::Status::kUnusable);
 }
 
 TEST_F(EpochScanCheckpointTest, ACheckpointOverSeveralChunksHoldsEveryRow) {
   const std::string value(32 * 1024, 'v');
   const size_t rows = EpochScanCheckpoint::kChunkBytes / value.size() + 8;
-  const size_t rows_per_commit = 16;
   {
-    auto config = MakeConfig();
-    helios::storage::Database db(config);
-    TestHelper::CreateTable(db, kTable, value.size());
-    for (size_t i = 0; i < rows; i += rows_per_commit) {
-      std::vector<TestHelper::RowWrite> writes;
-      for (size_t j = i; j < std::min(i + rows_per_commit, rows); ++j) {
-        writes.push_back({kTable, "key" + std::to_string(j),
-                          TestHelper::Row(value)});
-      }
-      std::string commit_reason;
-      ASSERT_TRUE(TestHelper::CommitRows(db, {}, writes, {}, {}, commit_reason))
-          << commit_reason;
-    }
+    helios::storage::Database db(config_);
+    write_chunks(db, kTable, value, rows, false);
     ASSERT_TRUE(db.WriteCheckpoint());
   }
 
@@ -338,26 +302,8 @@ TEST_F(EpochScanCheckpointTest, OneThreadAppliesEachIndexOfTheCheckpoint) {
   const std::string value(32 * 1024, 'v');
   const size_t rows = EpochScanCheckpoint::kChunkBytes / value.size() + 8;
   {
-    auto config = MakeConfig();
-    helios::storage::Database db(config);
-    for (const auto &table : tables) {
-      TestHelper::CreateTable(db, table, value.size());
-      ASSERT_TRUE(db.CreateSecondaryIndex(
-          table, kIndex, helios::storage::IndexConstraint::kNone));
-      for (size_t i = 0; i < rows; i += 16) {
-        std::vector<TestHelper::RowWrite> writes;
-        std::vector<TestHelper::IndexOp> index_ops;
-        for (size_t j = i; j < std::min(i + 16, rows); ++j) {
-          const std::string key = "key" + std::to_string(j);
-          writes.push_back({table, key, TestHelper::Row(value)});
-          index_ops.push_back({table, kIndex, "s" + std::to_string(j), key});
-        }
-        std::string reason;
-        ASSERT_TRUE(
-            TestHelper::CommitRows(db, {}, writes, index_ops, {}, reason))
-            << reason;
-      }
-    }
+    helios::storage::Database db(config_);
+    for (const auto &table : tables) write_chunks(db, table, value, rows, true);
     ASSERT_TRUE(db.WriteCheckpoint());
   }
 
@@ -373,21 +319,21 @@ TEST_F(EpochScanCheckpointTest, OneThreadAppliesEachIndexOfTheCheckpoint) {
              std::to_string(chunk.index_id)]
         .insert(worker);
   };
-  helios::storage::wal::Logger logger(MakeConfig());
+  helios::storage::wal::Logger logger(config_);
   ASSERT_EQ(logger.Recover(recovery).status,
             helios::storage::wal::Logger::RecoveryStatus::kOk);
   EXPECT_EQ(appliers.size(), 2 * tables.size());
   EXPECT_GT(chunks, appliers.size());
-  for (const auto &[scope, threads] : appliers)
+  for (const auto &[scope, threads] : appliers) {
     EXPECT_EQ(threads.size(), 1u) << scope;
+  }
 }
 
 TEST_F(EpochScanCheckpointTest, ATruncatedCheckpointIsRefused) {
   {
-    auto config = MakeConfig();
-    helios::storage::Database db(config);
-    TestHelper::CreateTable(db, kTable);
-    ASSERT_TRUE(CommitWrite(db, "alice", "one"));
+    helios::storage::Database db(config_);
+    ASSERT_TRUE(TestHelper::CreateTable(db, kTable));
+    ASSERT_TRUE(TestHelper::Write(db, kTable, "alice", "one"));
     ASSERT_TRUE(db.WriteCheckpoint());
   }
 
@@ -397,66 +343,61 @@ TEST_F(EpochScanCheckpointTest, ATruncatedCheckpointIsRefused) {
                                std::filesystem::file_size(working_path()) - 3);
   std::filesystem::rename(working_path(), checkpoint_path());
 
-  EXPECT_EQ(EpochScanCheckpoint::Load(work_dir_).status,
+  EXPECT_EQ(EpochScanCheckpoint::Load(config_.work_dir).status,
             EpochScanCheckpoint::LoadResult::Status::kUnusable);
 }
 
 TEST_F(EpochScanCheckpointTest, TheLogTailWinsOverTheCheckpoint) {
   {
-    auto config = MakeConfig();
-    helios::storage::Database db(config);
-    TestHelper::CreateTable(db, kTable);
-    ASSERT_TRUE(CommitWrite(db, "alice", "one"));
-    ASSERT_TRUE(CommitWrite(db, "bob", "one"));
-    ASSERT_TRUE(CommitWrite(db, "carol", "one"));
+    helios::storage::Database db(config_);
+    ASSERT_TRUE(TestHelper::CreateTable(db, kTable));
+    ASSERT_TRUE(TestHelper::Write(db, kTable, "alice", "one"));
+    ASSERT_TRUE(TestHelper::Write(db, kTable, "bob", "one"));
+    ASSERT_TRUE(TestHelper::Write(db, kTable, "carol", "one"));
     ASSERT_TRUE(db.WriteCheckpoint());
-    // Written after the start epoch: the checkpoint holds the old version of
-    // alice and no version of dave, and the tail has to supply both.
-    ASSERT_TRUE(CommitWrite(db, "alice", "two"));
-    ASSERT_TRUE(CommitDelete(db, "carol"));
-    ASSERT_TRUE(CommitWrite(db, "dave", "two"));
+    ASSERT_TRUE(TestHelper::Write(db, kTable, "alice", "two"));
+    ASSERT_TRUE(TestHelper::Delete(db, kTable, "carol"));
+    ASSERT_TRUE(TestHelper::Write(db, kTable, "dave", "two"));
   }
 
-  auto config = MakeConfig();
-  helios::storage::Database db(config);
-  TestHelper::CreateTable(db, kTable);
-  EXPECT_EQ(Read(db, "alice").value, "two");
-  // Only the checkpoint holds this one: its record is in a frame the replay
-  // skips.
-  EXPECT_EQ(Read(db, "bob").value, "one");
-  EXPECT_FALSE(Read(db, "carol").found);
-  EXPECT_EQ(Read(db, "dave").value, "two");
+  helios::storage::Database db(config_);
+  EXPECT_EQ(TestHelper::Read(db, kTable, "alice"), "two");
+  // Only the checkpoint supplies the unchanged row.
+  EXPECT_EQ(TestHelper::Read(db, kTable, "bob"), "one");
+  EXPECT_FALSE(TestHelper::Read(db, kTable, "carol"));
+  EXPECT_EQ(TestHelper::Read(db, kTable, "dave"), "two");
 }
 
 TEST_F(EpochScanCheckpointTest,
        RecoveryWithTheCheckpointMatchesRecoveryWithout) {
   {
-    auto config = MakeConfig();
-    helios::storage::Database db(config);
-    TestHelper::CreateTable(db, kTable);
+    helios::storage::Database db(config_);
+    ASSERT_TRUE(TestHelper::CreateTable(db, kTable));
     ASSERT_TRUE(db.CreateSecondaryIndex(
         kTable, kIndex, helios::storage::IndexConstraint::kNone));
     ASSERT_TRUE(CommitIndexedWrite(db, "alice", "one", "s"));
     ASSERT_TRUE(CommitIndexedWrite(db, "bob", "one", "t"));
     ASSERT_TRUE(db.WriteCheckpoint());
-    ASSERT_TRUE(CommitWrite(db, "alice", "two"));
-    ASSERT_TRUE(CommitDelete(db, "bob"));
+    ASSERT_TRUE(TestHelper::Write(db, kTable, "alice", "two"));
+    ASSERT_TRUE(TestHelper::Delete(db, kTable, "bob"));
     ASSERT_TRUE(CommitIndexedWrite(db, "carol", "two", "s"));
   }
 
-  const auto checkpoint = EpochScanCheckpoint::Load(work_dir_);
+  const auto checkpoint = EpochScanCheckpoint::Load(config_.work_dir);
   ASSERT_EQ(checkpoint.status, EpochScanCheckpoint::LoadResult::Status::kOk);
 
-  // What the replay leaves out, and that it leaves out something at all.
+  helios::storage::EpochNumber last_epoch = 0;
   {
-    Wal wal(work_dir_, helios::storage::wal::WalIo::Posix(), 1ull << 20);
+    Wal wal(config_.work_dir, helios::storage::wal::WalIo::Posix(),
+            config_.wal_segment_bytes);
     auto full = wal.Scan(0);
     ASSERT_EQ(full.status, WalScanResult::Status::kOk);
     EXPECT_EQ(full.frames_skipped, 0u);
-    last_epoch_ = full.last_epoch;
+    last_epoch = full.last_epoch;
   }
   {
-    Wal wal(work_dir_, helios::storage::wal::WalIo::Posix(), 1ull << 20);
+    Wal wal(config_.work_dir, helios::storage::wal::WalIo::Posix(),
+            config_.wal_segment_bytes);
     auto filtered =
         wal.Scan(checkpoint.start_epoch,
                  [&checkpoint](const helios::storage::wal::LogRecords &batch) {
@@ -468,49 +409,27 @@ TEST_F(EpochScanCheckpointTest,
     EXPECT_GT(filtered.frames_skipped, 0u);
     EXPECT_GT(filtered.bytes_skipped, 0u);
     // The end of the log and how far it is durable come from every frame.
-    EXPECT_EQ(filtered.last_epoch, last_epoch_);
+    EXPECT_EQ(filtered.last_epoch, last_epoch);
   }
 
-  std::vector<std::string> with_checkpoint;
-  std::vector<std::string> index_with_checkpoint;
-  {
-    auto config = MakeConfig();
-    helios::storage::Database db(config);
-    TestHelper::CreateTable(db, kTable);
-    with_checkpoint = ReadAliceBobCarol(db);
-    index_with_checkpoint = ReadIndex(db);
+  for (bool with_checkpoint : {true, false}) {
+    SCOPED_TRACE(with_checkpoint);
+    if (!with_checkpoint) {
+      ASSERT_TRUE(std::filesystem::remove(checkpoint_path()));
+    }
+    helios::storage::Database db(config_);
+    using Rows = std::vector<std::pair<std::string, std::string>>;
+    EXPECT_EQ(TestHelper::Scan(db, kTable, "", TestHelper::kMaxKey),
+              (Rows{{"alice", "two"}, {"carol", "two"}}));
+    EXPECT_EQ(ReadIndex(db),
+              (std::vector<std::string>{"s/alice=two", "s/carol=two"}));
   }
-
-  std::error_code ec;
-  ASSERT_TRUE(std::filesystem::remove(checkpoint_path(), ec)) << ec.message();
-  std::vector<std::string> without_checkpoint;
-  std::vector<std::string> index_without_checkpoint;
-  {
-    auto config = MakeConfig();
-    helios::storage::Database db(config);
-    TestHelper::CreateTable(db, kTable);
-    without_checkpoint = ReadAliceBobCarol(db);
-    index_without_checkpoint = ReadIndex(db);
-  }
-
-  EXPECT_EQ(with_checkpoint, without_checkpoint);
-  EXPECT_EQ(with_checkpoint,
-            (std::vector<std::string>{"alice=two", "bob=", "carol=two"}));
-  EXPECT_EQ(index_with_checkpoint, index_without_checkpoint);
-  // The index reaches the row the tail rewrote and the one it added, and no
-  // longer reaches the row the tail deleted.
-  EXPECT_EQ(index_with_checkpoint,
-            (std::vector<std::string>{"s/alice=two", "s/carol=two"}));
 }
 
-// The checkpoint keys a non-unique index record by its secondary key, as the
-// log does, so a removal in the tail cancels the non-unique index record the
-// checkpoint holds.
 TEST_F(EpochScanCheckpointTest, ANonUniqueRecordTheTailRemovesStaysRemoved) {
   {
-    auto config = MakeConfig();
-    helios::storage::Database db(config);
-    TestHelper::CreateTable(db, kTable);
+    helios::storage::Database db(config_);
+    ASSERT_TRUE(TestHelper::CreateTable(db, kTable));
     ASSERT_TRUE(db.CreateSecondaryIndex(
         kTable, kIndex, helios::storage::IndexConstraint::kNone));
     ASSERT_TRUE(CommitIndexedWrite(db, "alice", "one", "s"));
@@ -527,16 +446,14 @@ TEST_F(EpochScanCheckpointTest, ANonUniqueRecordTheTailRemovesStaysRemoved) {
   const std::vector<std::string> expected{"s/alice=one", "s/dave=four",
                                           "t/carol=three"};
   {
-    auto config = MakeConfig();
-    helios::storage::Database db(config);
+    helios::storage::Database db(config_);
     EXPECT_EQ(ReadIndex(db), expected);
   }
   // The log alone recovers the same non-unique index records.
   std::error_code ec;
   ASSERT_TRUE(std::filesystem::remove(checkpoint_path(), ec)) << ec.message();
   {
-    auto config = MakeConfig();
-    helios::storage::Database db(config);
+    helios::storage::Database db(config_);
     EXPECT_EQ(ReadIndex(db), expected);
   }
 }
@@ -547,9 +464,8 @@ TEST_F(EpochScanCheckpointTest, ANonUniqueRecordTheTailRemovesStaysRemoved) {
 TEST_F(EpochScanCheckpointTest,
        ARestoredNonUniqueRecordKeepsItsPrimaryKeyLength) {
   {
-    auto config = MakeConfig();
-    helios::storage::Database db(config);
-    TestHelper::CreateTable(db, kTable);
+    helios::storage::Database db(config_);
+    ASSERT_TRUE(TestHelper::CreateTable(db, kTable));
     ASSERT_TRUE(db.CreateSecondaryIndex(
         kTable, kIndex, helios::storage::IndexConstraint::kNone));
     ASSERT_TRUE(CommitIndexedWrite(db, "a", "one", "sss"));
@@ -561,8 +477,7 @@ TEST_F(EpochScanCheckpointTest,
   const std::vector<std::string> expected{"s/bbb=two", "ss/cc=three",
                                           "sss/a=one"};
   {
-    auto config = MakeConfig();
-    helios::storage::Database db(config);
+    helios::storage::Database db(config_);
     EXPECT_EQ(ReadIndex(db), expected);
 
     // A restored non-unique index record is removed by its two keys and
@@ -582,29 +497,25 @@ TEST_F(EpochScanCheckpointTest,
   std::error_code ec;
   ASSERT_TRUE(std::filesystem::remove(checkpoint_path(), ec)) << ec.message();
   {
-    auto config = MakeConfig();
-    helios::storage::Database db(config);
+    helios::storage::Database db(config_);
     EXPECT_EQ(ReadIndex(db), expected);
   }
 }
 
 TEST_F(EpochScanCheckpointTest, AQuietTailAfterTheCheckpointIsAccepted) {
   {
-    auto config = MakeConfig();
-    helios::storage::Database db(config);
-    TestHelper::CreateTable(db, kTable);
-    ASSERT_TRUE(CommitWrite(db, "alice", "one"));
-    ASSERT_TRUE(CommitWrite(db, "bob", "one"));
-    // Nothing is written afterwards, so the scan ends past the epoch of the
-    // last frame the log holds: the database went quiet before the checkpoint
-    // did.
+    helios::storage::Database db(config_);
+    ASSERT_TRUE(TestHelper::CreateTable(db, kTable));
+    ASSERT_TRUE(TestHelper::Write(db, kTable, "alice", "one"));
+    ASSERT_TRUE(TestHelper::Write(db, kTable, "bob", "one"));
     ASSERT_TRUE(db.WriteCheckpoint());
   }
 
-  const auto checkpoint = EpochScanCheckpoint::Load(work_dir_);
+  const auto checkpoint = EpochScanCheckpoint::Load(config_.work_dir);
   ASSERT_EQ(checkpoint.status, EpochScanCheckpoint::LoadResult::Status::kOk);
   {
-    Wal wal(work_dir_, helios::storage::wal::WalIo::Posix(), 1ull << 20);
+    Wal wal(config_.work_dir, helios::storage::wal::WalIo::Posix(),
+            config_.wal_segment_bytes);
     auto scan = wal.Scan(0);
     ASSERT_EQ(scan.status, WalScanResult::Status::kOk);
     // Closed epochs with no writes need no frames of their own.
@@ -612,86 +523,48 @@ TEST_F(EpochScanCheckpointTest, AQuietTailAfterTheCheckpointIsAccepted) {
   }
 
   {
-    auto config = MakeConfig();
-    helios::storage::Database db(config);
-    EXPECT_EQ(Read(db, "alice").value, "one");
-    EXPECT_EQ(Read(db, "bob").value, "one");
-    ASSERT_TRUE(CommitWrite(db, "alice", "two"));
+    helios::storage::wal::Logger logger(config_);
+    const auto recovery = logger.Recover();
+    ASSERT_EQ(recovery.status,
+              helios::storage::wal::Logger::RecoveryStatus::kOk);
+    EXPECT_EQ(recovery.durable_epoch, checkpoint.end_epoch);
+  }
+  {
+    helios::storage::Database db(config_);
+    EXPECT_EQ(TestHelper::Read(db, kTable, "alice"), "one");
+    EXPECT_EQ(TestHelper::Read(db, kTable, "bob"), "one");
+    ASSERT_TRUE(TestHelper::Write(db, kTable, "alice", "two"));
   }
 
-  // The new write must be newer than the recovered checkpoint, so its next
-  // replay cannot skip it as a frame the checkpoint already covers.
-  auto config = MakeConfig();
-  helios::storage::Database db(config);
-  EXPECT_EQ(Read(db, "alice").value, "two");
-  EXPECT_EQ(Read(db, "bob").value, "one");
+  // The second restart must replay the new write above the checkpoint.
+  helios::storage::Database db(config_);
+  EXPECT_EQ(TestHelper::Read(db, kTable, "alice"), "two");
+  EXPECT_EQ(TestHelper::Read(db, kTable, "bob"), "one");
 }
 
-// A log that ends below the checkpoint's end epoch still resumes above it:
-// publication waited for that epoch to become durable, so resuming below it
-// would hand later commits epochs a replay treats as covered.
-TEST_F(EpochScanCheckpointTest, RecoveryTakesTheCheckpointEndEpoch) {
-  {
-    auto config = MakeConfig();
-    helios::storage::Database db(config);
-    TestHelper::CreateTable(db, kTable);
-    ASSERT_TRUE(CommitWrite(db, "alice", "one"));
-    // The database goes quiet before the checkpoint does, so the checkpoint
-    // ends above the epoch of the log's last frame.
-    ASSERT_TRUE(db.WriteCheckpoint());
-  }
-
-  const auto checkpoint = EpochScanCheckpoint::Load(work_dir_);
-  ASSERT_EQ(checkpoint.status, EpochScanCheckpoint::LoadResult::Status::kOk);
-  {
-    Wal wal(work_dir_, helios::storage::wal::WalIo::Posix(), 1ull << 20);
-    auto scan = wal.Scan(0);
-    ASSERT_EQ(scan.status, WalScanResult::Status::kOk);
-    ASSERT_LT(scan.last_epoch, checkpoint.end_epoch);
-  }
-
-  helios::storage::wal::Logger logger(MakeConfig());
-  const auto recovery = logger.Recover();
-  ASSERT_EQ(recovery.status, helios::storage::wal::Logger::RecoveryStatus::kOk);
-  EXPECT_EQ(recovery.durable_epoch, checkpoint.end_epoch);
-}
-
-TEST_F(EpochScanCheckpointTest, ARowLockedDuringTheScanIsRetried) {
+TEST_F(EpochScanCheckpointTest, ARowChangedDuringItsCopyIsRetried) {
   Pipe scan_arrived;
   Pipe scan_release;
   Pipe write_arrived;
   Pipe write_release;
 
-  auto config = MakeConfig();
-  helios::storage::Database db(config);
-  TestHelper::CreateTable(db, kTable);
-  ASSERT_TRUE(CommitWrite(db, "alice", std::string(64, 'a')));
-  ASSERT_TRUE(CommitWrite(db, "bob", std::string(64, 'a')));
+  helios::storage::Database db(config_);
+  ASSERT_TRUE(TestHelper::CreateTable(db, kTable));
+  ASSERT_TRUE(TestHelper::Write(db, kTable, "alice", std::string(64, 'a')));
+  ASSERT_TRUE(TestHelper::Write(db, kTable, "bob", std::string(64, 'a')));
 
   points_.arm("HELIOS_DEBUG_SYNC_CHECKPOINT_BEFORE_ROW_COPY",
-              "arrive_and_wait:" + std::to_string(scan_arrived.write_fd()) +
-                  ":" + std::to_string(scan_release.read_fd()));
+              arrive_and_wait(scan_arrived, scan_release));
   points_.arm("HELIOS_DEBUG_SYNC_SILO_COMMIT_BETWEEN_ROW_INSTALLS",
-              "arrive_and_wait:" + std::to_string(write_arrived.write_fd()) +
-                  ":" + std::to_string(write_release.read_fd()));
+              arrive_and_wait(write_arrived, write_release));
 
   uint64_t version_retries = 0;
   auto scan = std::async(std::launch::async, [&db, &version_retries] {
     return db.WriteCheckpoint(&version_retries);
   });
-  // See ReleaseOnExit: unblocks a scan parked at its current wait before
-  // `scan`'s own destructor would otherwise join it forever.
   ReleaseOnExit release_scan_on_exit{scan_release.write_fd()};
-  // Reverse destruction must close before the release byte fires below, or a
-  // scan released back into an open pipe just re-arrives and parks again;
-  // this guard covers the window before the releaser exists.
-  CloseWriteOnExit close_scan_arrived_early{scan_arrived};
-
-  // The scan has loaded a version and is about to copy the bytes it belongs
-  // to; nothing has locked that row yet.
-  char announcement = 0;
-  ASSERT_TRUE(wait_readable(scan_arrived.read_fd(), kTestTimeout));
-  ASSERT_EQ(::read(scan_arrived.read_fd(), &announcement, 1), 1);
+  // Pause between the version read and the copy.
+  ASSERT_NO_FATAL_FAILURE(release_later_copies(scan_arrived));
 
   auto writer = std::async(std::launch::async, [&db] {
     std::string commit_reason;
@@ -704,39 +577,19 @@ TEST_F(EpochScanCheckpointTest, ARowLockedDuringTheScanIsRetried) {
   ReleaseOnExit release_write_on_exit{write_release.write_fd()};
 
   // One row is installed and published; the other remains locked.
+  char announcement = 0;
   ASSERT_TRUE(wait_readable(write_arrived.read_fd(), kTestTimeout));
   ASSERT_EQ(::read(write_arrived.read_fd(), &announcement, 1), 1);
-  // Releasing the scan here makes it copy bytes the writer is changing, which
-  // its second version read has to reject.
+  // The change between version reads must invalidate the copy.
   ASSERT_EQ(::write(scan_release.write_fd(), "r", 1), 1);
 
-  // From here the scan may reach the point again on any retry, so arrivals are
-  // answered by a thread of their own.
-  auto releaser = std::async(std::launch::async, [&] {
-    for (;;) {
-      char arrived = 0;
-      if (::read(scan_arrived.read_fd(), &arrived, 1) != 1) return;
-      if (::write(scan_release.write_fd(), "r", 1) != 1) return;
-    }
-  });
-  // See CloseWriteOnExit: an early return still delivers the EOF the
-  // releaser's read loop above is waiting on.
-  CloseWriteOnExit close_scan_arrived_on_exit{scan_arrived};
-
-  std::this_thread::sleep_for(std::chrono::milliseconds(100));
   ASSERT_EQ(::write(write_release.write_fd(), "r", 1), 1);
   ASSERT_EQ(writer.wait_for(kTestTimeout), std::future_status::ready);
   EXPECT_TRUE(writer.get());
 
   ASSERT_EQ(scan.wait_for(kTestTimeout), std::future_status::ready);
   EXPECT_TRUE(scan.get());
-  // The scan's old version must be rejected whether the row is already
-  // published or is still locked by the writer.
   EXPECT_GT(version_retries, 0u);
-  scan_arrived.close_write();
-  ASSERT_EQ(releaser.wait_for(kTestTimeout), std::future_status::ready);
-  releaser.get();
-
   const auto records = CheckpointRecords();
   for (const char *key : {"alice", "bob"}) {
     const auto value = RowInCheckpoint(records, key);
@@ -749,9 +602,8 @@ TEST_F(EpochScanCheckpointTest, VersionsAboveTheStartEpochAreLeftToTheLog) {
   Pipe scan_arrived;
   Pipe scan_release;
   {
-    auto config = MakeConfig();
-    helios::storage::Database db(config);
-    TestHelper::CreateTable(db, kTable);
+    helios::storage::Database db(config_);
+    ASSERT_TRUE(TestHelper::CreateTable(db, kTable));
     ASSERT_TRUE(db.CreateSecondaryIndex(
         kTable, kIndex, helios::storage::IndexConstraint::kNone));
     ASSERT_TRUE(db.CreateSecondaryIndex(
@@ -766,17 +618,13 @@ TEST_F(EpochScanCheckpointTest, VersionsAboveTheStartEpochAreLeftToTheLog) {
     }
 
     points_.arm("HELIOS_DEBUG_SYNC_CHECKPOINT_BEFORE_ROW_COPY",
-                "arrive_and_wait:" + std::to_string(scan_arrived.write_fd()) +
-                    ":" + std::to_string(scan_release.read_fd()));
+                arrive_and_wait(scan_arrived, scan_release));
     auto scan =
         std::async(std::launch::async, [&db] { return db.WriteCheckpoint(); });
     ReleaseOnExit release_scan_on_exit{scan_release.write_fd()};
-    CloseWriteOnExit close_scan_arrived_early{scan_arrived};
-    char announcement = 0;
-    ASSERT_TRUE(wait_readable(scan_arrived.read_fd(), kTestTimeout));
-    ASSERT_EQ(::read(scan_arrived.read_fd(), &announcement, 1), 1);
+    ASSERT_NO_FATAL_FAILURE(release_later_copies(scan_arrived));
 
-    ASSERT_TRUE(CommitWrite(db, "alice", "two"));
+    ASSERT_TRUE(TestHelper::Write(db, kTable, "alice", "two"));
     ASSERT_TRUE(TestHelper::CommitRows(
         db, {}, {{kTable, "carol", "", helios::storage::RowOp::kDelete}},
         {{kTable, kIndex, "s", "carol", true},
@@ -788,18 +636,9 @@ TEST_F(EpochScanCheckpointTest, VersionsAboveTheStartEpochAreLeftToTheLog) {
         db, {}, {}, {{kTable, kUnique, "bob", "nobody", true}}, {}, reason))
         << reason;
 
-    auto releaser = std::async(std::launch::async, [&] {
-      for (;;) {
-        if (::write(scan_release.write_fd(), "r", 1) != 1) return;
-        char arrived = 0;
-        if (::read(scan_arrived.read_fd(), &arrived, 1) != 1) return;
-      }
-    });
-    CloseWriteOnExit close_scan_arrived_on_exit{scan_arrived};
+    ASSERT_EQ(::write(scan_release.write_fd(), "r", 1), 1);
     ASSERT_EQ(scan.wait_for(kTestTimeout), std::future_status::ready);
     ASSERT_TRUE(scan.get());
-    scan_arrived.close_write();
-    ASSERT_EQ(releaser.wait_for(kTestTimeout), std::future_status::ready);
   }
 
   const auto records = CheckpointRecords();
@@ -811,7 +650,6 @@ TEST_F(EpochScanCheckpointTest, VersionsAboveTheStartEpochAreLeftToTheLog) {
   std::sort(primary_keys.begin(), primary_keys.end());
   EXPECT_EQ(primary_keys, (std::vector<std::string>{"alice", "bob"}));
 
-  const std::vector<std::string> rows{"alice=two", "bob=one", "carol="};
   const std::vector<std::string> index{"s/alice=two", "s/bob=one",
                                        "s/dave=two"};
   const std::vector<std::string> unique{"alice/alice=two", "bob/bob=one"};
@@ -821,19 +659,13 @@ TEST_F(EpochScanCheckpointTest, VersionsAboveTheStartEpochAreLeftToTheLog) {
       ASSERT_TRUE(std::filesystem::remove(checkpoint_path(), ec))
           << ec.message();
     }
-    auto config = MakeConfig();
-    helios::storage::Database db(config);
-    EXPECT_EQ(ReadAliceBobCarol(db), rows) << with_checkpoint;
-    EXPECT_EQ(Read(db, "dave").value, "two") << with_checkpoint;
+    helios::storage::Database db(config_);
+    using Rows = std::vector<std::pair<std::string, std::string>>;
+    EXPECT_EQ(TestHelper::Scan(db, kTable, "", TestHelper::kMaxKey),
+              (Rows{{"alice", "two"}, {"bob", "one"}, {"dave", "two"}}))
+        << with_checkpoint;
     EXPECT_EQ(ReadIndex(db), index) << with_checkpoint;
-    auto result = db.ScanIndex(kTable, kUnique, "", "\xff", 0, false);
-    db.ReleaseThreadEpoch();
-    std::vector<std::string> hits;
-    for (const auto &row : result.rows) {
-      hits.emplace_back(row.secondary_key + "/" + row.primary_key + "=" +
-                        TestHelper::RowPayload(row.value));
-    }
-    EXPECT_EQ(hits, unique) << with_checkpoint;
+    EXPECT_EQ(ReadIndex(db, kUnique), unique) << with_checkpoint;
   }
 }
 
@@ -899,13 +731,12 @@ TEST_F(EpochScanCheckpointTest, TheSecondaryWalkServesTheSegmentPool) {
   CloseWriteOnExit close_scan_arrived{scan_arrived};
   CloseWriteOnExit close_prepare_arrived{prepare_arrived};
 
-  auto config = MakeConfig();
-  config.wal_segment_bytes = 4ull << 20;
-  config.wal_budget_bytes = 2 * config.wal_segment_bytes;
-  helios::storage::Database db(config);
+  config_.wal_segment_bytes = 4ull << 20;
+  config_.wal_budget_bytes = 2 * config_.wal_segment_bytes;
+  helios::storage::Database db(config_);
   // Tables are walked newest first: the indexed table, then the traffic.
-  TestHelper::CreateTable(db, kTraffic, value.size());
-  TestHelper::CreateTable(db, kTable);
+  ASSERT_TRUE(TestHelper::CreateTable(db, kTraffic, value.size()));
+  ASSERT_TRUE(TestHelper::CreateTable(db, kTable));
   ASSERT_TRUE(db.CreateSecondaryIndex(kTable, kIndex,
                                       helios::storage::IndexConstraint::kNone));
   for (uint64_t i = 0; i < kRows; i += 1024) {
@@ -923,11 +754,9 @@ TEST_F(EpochScanCheckpointTest, TheSecondaryWalkServesTheSegmentPool) {
   }
 
   points_.arm("HELIOS_DEBUG_SYNC_CHECKPOINT_BEFORE_ROW_COPY",
-              "arrive_and_wait:" + std::to_string(scan_arrived.write_fd()) +
-                  ":" + std::to_string(scan_release.read_fd()));
+              arrive_and_wait(scan_arrived, scan_release));
   points_.arm("HELIOS_DEBUG_SYNC_WAL_PREPARE_AFTER_DIRECTORY_SYNC",
-              "arrive_and_wait:" + std::to_string(prepare_arrived.write_fd()) +
-                  ":" + std::to_string(prepare_release.read_fd()));
+              arrive_and_wait(prepare_arrived, prepare_release));
 
   std::atomic<bool> stop_traffic{false};
   std::future<bool> traffic;
@@ -949,7 +778,7 @@ TEST_F(EpochScanCheckpointTest, TheSecondaryWalkServesTheSegmentPool) {
     ASSERT_LT(i, 64) << "no capture started";
     ASSERT_TRUE(CommitTraffic(db, kTraffic, value));
     WaitUntil([&] { return row_copies.load() != 0; },
-               std::chrono::milliseconds(250));
+              std::chrono::milliseconds(250));
   }
   // The capture parks on the last primary row of the indexed table, with the
   // pool topped up by its primary walk.
@@ -984,12 +813,13 @@ TEST_F(EpochScanCheckpointTest, KeysInsertedAboveTheWalkDoNotExtendIt) {
   constexpr int kRows = 64;
   Pipe scan_arrived;
   Pipe scan_release;
-  auto config = MakeConfig();
-  helios::storage::Database db(config);
-  TestHelper::CreateTable(db, kTable);
+  helios::storage::Database db(config_);
+  ASSERT_TRUE(TestHelper::CreateTable(db, kTable));
+  std::vector<TestHelper::RowWrite> rows;
   for (int i = 0; i < kRows; ++i) {
-    ASSERT_TRUE(CommitWrite(db, "k" + std::to_string(100 + i), "one"));
+    rows.push_back({kTable, "k" + std::to_string(100 + i), "one"});
   }
+  ASSERT_TRUE(TestHelper::CommitWrites(db, rows));
 
   // The inserts are capped, so an unbounded walk ends too.
   std::atomic<int> copies{0};
@@ -998,7 +828,8 @@ TEST_F(EpochScanCheckpointTest, KeysInsertedAboveTheWalkDoNotExtendIt) {
     while (::read(scan_arrived.read_fd(), &arrived, 1) == 1) {
       const int copy = ++copies;
       if (copy <= 4 * kRows &&
-          !CommitWrite(db, "z" + std::to_string(1000 + copy), "two")) {
+          !TestHelper::Write(db, kTable, "z" + std::to_string(1000 + copy),
+                             "two")) {
         return false;
       }
       if (::write(scan_release.write_fd(), "r", 1) != 1) return false;
@@ -1007,8 +838,7 @@ TEST_F(EpochScanCheckpointTest, KeysInsertedAboveTheWalkDoNotExtendIt) {
   });
   CloseWriteOnExit close_scan_arrived{scan_arrived};
   points_.arm("HELIOS_DEBUG_SYNC_CHECKPOINT_BEFORE_ROW_COPY",
-              "arrive_and_wait:" + std::to_string(scan_arrived.write_fd()) +
-                  ":" + std::to_string(scan_release.read_fd()));
+              arrive_and_wait(scan_arrived, scan_release));
 
   auto scan =
       std::async(std::launch::async, [&db] { return db.WriteCheckpoint(); });
@@ -1023,10 +853,9 @@ TEST_F(EpochScanCheckpointTest, KeysInsertedAboveTheWalkDoNotExtendIt) {
 
 TEST_F(EpochScanCheckpointTest, ALeftoverWorkingFileIsNotRead) {
   {
-    auto config = MakeConfig();
-    helios::storage::Database db(config);
-    TestHelper::CreateTable(db, kTable);
-    ASSERT_TRUE(CommitWrite(db, "alice", "one"));
+    helios::storage::Database db(config_);
+    ASSERT_TRUE(TestHelper::CreateTable(db, kTable));
+    ASSERT_TRUE(TestHelper::Write(db, kTable, "alice", "one"));
     ASSERT_TRUE(db.WriteCheckpoint());
   }
 
