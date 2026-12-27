@@ -1,0 +1,38 @@
+# Scans longer than the 1,024 rows an index cursor fetches at a time.
+SET cte_max_recursion_depth = 3000;
+CREATE TABLE t (id INT PRIMARY KEY, s INT NOT NULL, KEY s (s));
+INSERT INTO t WITH RECURSIVE r AS (SELECT 0 AS n UNION ALL SELECT n + 1 FROM r WHERE n < 2504) SELECT n, n DIV 3 FROM r;
+
+let $i = 2;
+while ($i)
+{
+  let $path = `SELECT ELT($i, 'plan', 'row')`;
+  eval SET GLOBAL helios_read_path = '$path';
+  let $c = 2;
+  while ($c)
+  {
+    let $col = `SELECT ELT($c, 'id', 's')`;
+    let $from = `SELECT ELT($c, 'FORCE INDEX (PRIMARY)', 'FORCE INDEX (s)')`;
+    let $d = 2;
+    while ($d)
+    {
+      let $dir = `SELECT ELT($d, 'ASC', 'DESC')`;
+      eval SELECT $col FROM t $from ORDER BY $col $dir LIMIT 1022, 5;
+      eval SELECT $col FROM t $from ORDER BY $col $dir LIMIT 2046, 5;
+      let $w = 5;
+      while ($w)
+      {
+        let $where = `SELECT ELT($w, "$col >= 0", "$col > 400", "$col <= 500", "$col < 1", "$col BETWEEN 300 AND 700")`;
+        eval SELECT $col FROM t $from WHERE $where ORDER BY $col $dir LIMIT 3;
+        eval SELECT $col FROM t $from WHERE $where ORDER BY $col $dir LIMIT 1100, 2;
+        eval SELECT COUNT(*), SUM(id), MIN($col), MAX($col) FROM (SELECT * FROM t $from WHERE $where ORDER BY $col $dir LIMIT 5000) d;
+        dec $w;
+      }
+      dec $d;
+    }
+    eval SELECT MIN($col) FROM t $from WHERE $col > 5;
+    eval SELECT MAX($col) FROM t $from WHERE $col < 5;
+    dec $c;
+  }
+  dec $i;
+}
